@@ -1,8 +1,10 @@
 """Durable SQLite-backed state store with an in-memory read mirror for Stage 1.
 
 Every state-changing request commits atomically to SQLite (WAL mode,
-synchronous=FULL) before updating the in-memory mirror and before returning an
-HTTP response, ensuring crash safety across abrupt container restarts.
+synchronous=NORMAL by default for SIGKILL/process-restart safety; set
+EXPOSURE_SQLITE_SYNC=FULL for power-loss fsync) before updating the in-memory
+mirror and before returning an HTTP response, with bounded WAL growth
+(wal_autocheckpoint=1000, journal_size_limit=67108864).
 """
 from __future__ import annotations
 
@@ -50,6 +52,10 @@ class ApiError(Exception):
 
 def _body_hash(canonical_body: str) -> str:
     return hashlib.sha256(canonical_body.encode("utf-8")).hexdigest()
+
+
+def _hash_request_body(body: dict[str, Any], raw_body: str | None) -> str:
+    return _body_hash(raw_body if raw_body is not None else canonical_json(body))
 
 
 def _error_response(status: int, code: str, message: str) -> tuple[int, str]:
@@ -117,7 +123,8 @@ class ExposureStore:
         if sync_mode not in ("NORMAL", "FULL", "EXTRA"):
             sync_mode = "NORMAL"
         self._conn.execute(f"PRAGMA synchronous = {sync_mode};")
-        self._conn.execute("PRAGMA wal_autocheckpoint = 0;")
+        self._conn.execute("PRAGMA wal_autocheckpoint = 1000;")
+        self._conn.execute("PRAGMA journal_size_limit = 67108864;")
         self._conn.execute("PRAGMA foreign_keys = OFF;")
         self._init_schema()
         self._load_mirror()
@@ -662,6 +669,7 @@ class ExposureStore:
             raise ValidationError("deployments must be a list")
         deps_list: list[tuple[str, str, int, list[int], dict[str, str], int | None]] = []
         dep_map: dict[str, dict[str, str]] = {}
+        deps_by_pkg: dict[str, list[str]] = {}
         for idx, item in enumerate(p["deployments"]):
             d = require_exact_keys(
                 item,
@@ -695,6 +703,8 @@ class ExposureStore:
             if lsd is not None:
                 lsd = require_int_range(lsd, "last_scan_day", 0, highest_day)
             dep_map[did] = validated_pkgs
+            for pkg, ver in validated_pkgs.items():
+                deps_by_pkg.setdefault(pkg, []).append(ver)
             deps_list.append((did, tid, crit, windows, validated_pkgs, lsd))
 
         if not isinstance(p["advisories"], list):
@@ -758,6 +768,14 @@ class ExposureStore:
                 raise ValidationError("exposure fix_by does not match opened_day/severity")
             exp_keys.add((did, aid))
             exps_list.append((did, aid, pkg, ver, opened, due))
+
+        expected_exp_count = 0
+        for adv_pkg, adv_ranges, _adv_sev in adv_map.values():
+            for ver in deps_by_pkg.get(adv_pkg, ()):
+                if version_in_ranges(parse_version(ver), adv_ranges):
+                    expected_exp_count += 1
+        if len(exp_keys) != expected_exp_count:
+            raise ValidationError("exposures set is incomplete")
 
         if not isinstance(p["plans"], list):
             raise ValidationError("plans must be a list")
@@ -878,10 +896,15 @@ class ExposureStore:
     # --- Write operations (all idempotent, strictly ordered per spec §4) --------------
 
     def rotate_token(
-        self, caller_id: str, key: str, path: str, body: dict[str, Any]
+        self,
+        caller_id: str,
+        key: str,
+        path: str,
+        body: dict[str, Any],
+        *,
+        raw_body: str | None = None,
     ) -> tuple[int, str]:
-        canon = canonical_json(body)
-        bhash = _body_hash(canon)
+        bhash = _hash_request_body(body, raw_body)
         day = body["day"]
         new_token = body["token"]
         has_role = "role" in body
@@ -930,10 +953,11 @@ class ExposureStore:
                     "INSERT INTO historical_tokens (token) VALUES (?)",
                     (new_token,),
                 )
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
-                    (str(new_highest),),
-                )
+                if new_highest > self.highest_day:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
+                        (str(new_highest),),
+                    )
                 self._save_idempotency_tx(
                     caller_id, key, path, bhash, 200, resp_json
                 )
@@ -959,10 +983,15 @@ class ExposureStore:
             return (200, resp_json)
 
     def create_release(
-        self, caller_id: str, key: str, path: str, body: dict[str, Any]
+        self,
+        caller_id: str,
+        key: str,
+        path: str,
+        body: dict[str, Any],
+        *,
+        raw_body: str | None = None,
     ) -> tuple[int, str]:
-        canon = canonical_json(body)
-        bhash = _body_hash(canon)
+        bhash = _hash_request_body(body, raw_body)
         pkg = body["package"]
         ver = body["version"]
         day = body["day"]
@@ -991,10 +1020,11 @@ class ExposureStore:
                     "INSERT INTO releases (package, version, day) VALUES (?, ?, ?)",
                     (pkg, ver, day),
                 )
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
-                    (str(new_highest),),
-                )
+                if new_highest > self.highest_day:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
+                        (str(new_highest),),
+                    )
                 self._save_idempotency_tx(
                     caller_id, key, path, bhash, 201, resp_json
                 )
@@ -1010,10 +1040,15 @@ class ExposureStore:
             return (201, resp_json)
 
     def create_advisory(
-        self, caller_id: str, key: str, path: str, body: dict[str, Any]
+        self,
+        caller_id: str,
+        key: str,
+        path: str,
+        body: dict[str, Any],
+        *,
+        raw_body: str | None = None,
     ) -> tuple[int, str]:
-        canon = canonical_json(body)
-        bhash = _body_hash(canon)
+        bhash = _hash_request_body(body, raw_body)
         adv_id = body["advisory_id"]
         pkg = body["package"]
         ranges = body["ranges"]
@@ -1086,10 +1121,11 @@ class ExposureStore:
                             for e in new_exposures
                         ],
                     )
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
-                    (str(new_highest),),
-                )
+                if new_highest > self.highest_day:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
+                        (str(new_highest),),
+                    )
                 self._save_idempotency_tx(
                     caller_id, key, path, bhash, 201, resp_json
                 )
@@ -1115,9 +1151,10 @@ class ExposureStore:
         path: str,
         advisory_id: str,
         body: dict[str, Any],
+        *,
+        raw_body: str | None = None,
     ) -> tuple[int, str]:
-        canon = canonical_json(body)
-        bhash = _body_hash(canon)
+        bhash = _hash_request_body(body, raw_body)
         day = body["day"]
 
         with self._lock:
@@ -1145,10 +1182,11 @@ class ExposureStore:
                     "UPDATE advisories SET exploited_day = ? WHERE advisory_id = ?",
                     (day, advisory_id),
                 )
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
-                    (str(new_highest),),
-                )
+                if new_highest > self.highest_day:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
+                        (str(new_highest),),
+                    )
                 self._save_idempotency_tx(
                     caller_id, key, path, bhash, 200, resp_json
                 )
@@ -1169,9 +1207,10 @@ class ExposureStore:
         path: str,
         deployment_id: str,
         body: dict[str, Any],
+        *,
+        raw_body: str | None = None,
     ) -> tuple[int, str]:
-        canon = canonical_json(body)
-        bhash = _body_hash(canon)
+        bhash = _hash_request_body(body, raw_body)
         day = body["day"]
         pkg_list = body["packages"]
 
@@ -1289,10 +1328,11 @@ class ExposureStore:
                             for e in to_insert
                         ],
                     )
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
-                    (str(new_highest),),
-                )
+                if new_highest > self.highest_day:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
+                        (str(new_highest),),
+                    )
                 self._save_idempotency_tx(
                     caller_id, key, path, bhash, 200, resp_json
                 )
@@ -1327,9 +1367,10 @@ class ExposureStore:
         path: str,
         deployment_id: str,
         body: dict[str, Any],
+        *,
+        raw_body: str | None = None,
     ) -> tuple[int, str]:
-        canon = canonical_json(body)
-        bhash = _body_hash(canon)
+        bhash = _hash_request_body(body, raw_body)
         day = body["day"]
 
         with self._lock:
@@ -1367,10 +1408,11 @@ class ExposureStore:
                     "WHERE deployment_id = ?",
                     (new_crit, canonical_json(new_windows), deployment_id),
                 )
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
-                    (str(new_highest),),
-                )
+                if new_highest > self.highest_day:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
+                        (str(new_highest),),
+                    )
                 self._save_idempotency_tx(
                     caller_id, key, path, bhash, 200, resp_json
                 )
@@ -1386,10 +1428,15 @@ class ExposureStore:
             return (200, resp_json)
 
     def create_plan(
-        self, caller_id: str, key: str, path: str, body: dict[str, Any]
+        self,
+        caller_id: str,
+        key: str,
+        path: str,
+        body: dict[str, Any],
+        *,
+        raw_body: str | None = None,
     ) -> tuple[int, str]:
-        canon = canonical_json(body)
-        bhash = _body_hash(canon)
+        bhash = _hash_request_body(body, raw_body)
         day = body["day"]
         slots = body["slots"]
 
@@ -1425,10 +1472,11 @@ class ExposureStore:
                     "INSERT INTO plans (day, slots, upgrades_json) VALUES (?, ?, ?)",
                     (day, slots, canonical_json(upgrades)),
                 )
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
-                    (str(new_highest),),
-                )
+                if new_highest > self.highest_day:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('highest_day', ?)",
+                        (str(new_highest),),
+                    )
                 self._save_idempotency_tx(
                     caller_id, key, path, bhash, 201, resp_json
                 )

@@ -524,3 +524,179 @@ def test_hard_restart_persistence_and_50_concurrency():
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
+
+
+def test_wal_checkpoint_and_size_limit_bounded():
+    sys.path.insert(0, str(STAGE1_DIR))
+    import store as store_mod
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        db_path = os.path.join(tmp, "wal_cfg.db")
+        st = store_mod.ExposureStore(db_path)
+        try:
+            autockpt = st._conn.execute("PRAGMA wal_autocheckpoint;").fetchone()[0]
+            jslimit = st._conn.execute("PRAGMA journal_size_limit;").fetchone()[0]
+            assert autockpt == 1000, f"expected wal_autocheckpoint=1000, got {autockpt}"
+            assert jslimit == 67108864, f"expected journal_size_limit=67108864, got {jslimit}"
+        finally:
+            st.close()
+
+
+def test_http_keep_alive_unread_body_closes_cleanly(srv):
+    url = srv["url"]
+    port = srv["port"]
+    _reset(url)
+
+    def _raw_send_and_probe(req_bytes: bytes, expect_status: bytes) -> None:
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+            # Send request with unread body followed by a pipelined GET /health.
+            sock.sendall(
+                req_bytes
+                + b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            )
+            data = b""
+            while chunk := sock.recv(4096):
+                data += chunk
+        head, _, _ = data.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        assert expect_status in lines[0], f"expected {expect_status!r} in {lines[0]!r} (full={data!r})"
+        assert any(l.lower() == b"connection: close" for l in lines[1:]), f"missing Connection: close in {head!r}"
+        assert b"501" not in data, f"desync 501 observed: {data!r}"
+        # Fresh connection must succeed normally.
+        r = httpx.get(f"{url}/health", timeout=5.0)
+        assert r.status_code == 200 and r.json() == {"status": "ok"}
+
+    body10 = b"0123456789"
+    cases = [
+        (b"POST /summary HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\n" + body10, b" 405 "),
+        (b"POST /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\n" + body10, b" 405 "),
+        (b"GET /_test/reset HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\n" + body10, b" 405 "),
+        (b"POST /_test/export HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\n" + body10, b" 405 "),
+        (b"GET /_test/import HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\n" + body10, b" 405 "),
+        (b"POST /unknown-route HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\n" + body10, b" 404 "),
+        (b"POST /releases HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\n" + body10, b" 401 "),
+        (b"POST /releases HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-ops\r\nContent-Length: 10\r\n\r\n" + body10, b" 403 "),
+        (b"POST /deployments/missing/scans HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-scan\r\nContent-Length: 10\r\n\r\n" + body10, b" 404 "),
+        (b"GET /exposures?limit=999 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-ops\r\nContent-Length: 10\r\n\r\n" + body10, b" 422 "),
+        (b"POST /summary HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", b" 405 "),
+    ]
+    for req_bytes, status in cases:
+        _raw_send_and_probe(req_bytes, status)
+
+    # httpx pooled keep-alive client recovers cleanly after every early error.
+    with httpx.Client(base_url=url, timeout=5.0) as client:
+        for method, path, hdrs, content, expected in [
+            ("POST", "/summary", {}, body10, 405),
+            ("POST", "/health", {}, body10, 405),
+            ("POST", "/unknown-route", {}, body10, 404),
+            ("GET", "/exposures?limit=999", {"Authorization": "Bearer tok-ops"}, body10, 422),
+        ]:
+            r = client.request(method, path, headers=hdrs, content=content)
+            assert r.status_code == expected
+            ok = client.get("/health")
+            assert ok.status_code == 200 and ok.json() == {"status": "ok"}
+
+    # Normal keep-alive without unread body remains reusable on the same socket.
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(
+            b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        data = b""
+        while chunk := sock.recv(4096):
+            data += chunk
+    assert data.count(b'"status":"ok"') == 2, data
+
+
+def _raw_http_post(port: int, path: str, token: str, key: str, body: bytes) -> tuple[int, dict]:
+    req = (
+        f"POST {path} HTTP/1.1\r\n"
+        f"Host: 127.0.0.1\r\n"
+        f"Authorization: Bearer {token}\r\n"
+        f"Idempotency-Key: {key}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii") + body
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(req)
+        raw = b""
+        while chunk := sock.recv(4096):
+            raw += chunk
+    head, _, payload = raw.partition(b"\r\n\r\n")
+    status = int(head.split(b"\r\n", 1)[0].split(b" ")[1])
+    return status, json.loads(payload.decode("utf-8"))
+
+
+def test_idempotency_canonical_decoded_path(srv):
+    url = srv["url"]
+    port = srv["port"]
+    _reset(url)
+
+    assert _post(url, "/releases", "tok-feed", {"package": "libz", "version": "1.0.0", "day": 1}, "r1").status_code == 201
+    assert _post(url, "/advisories", "tok-feed", {
+        "advisory_id": "A1", "package": "libz",
+        "ranges": [{"introduced": "1.0.0", "fixed": None}],
+        "severity": 70, "likelihood": 100, "day": 1,
+    }, "a1").status_code == 201
+
+    # Encoded first, decoded second on /advisories/{id}/exploited
+    st1, b1 = _raw_http_post(port, "/advisories/A%31/exploited", "tok-feed", "canon-exp", b'{"day":2}')
+    st2, b2 = _raw_http_post(port, "/advisories/A1/exploited", "tok-feed", "canon-exp", b'{"day":2}')
+    assert st1 == 200 and st2 == 200 and b1 == b2
+
+    # Decoded first, encoded second on /deployments/{id}/scans
+    scan_body = b'{"day":3,"packages":[{"package":"libz","version":"1.0.0"}]}'
+    ss1, sb1 = _raw_http_post(port, "/deployments/d1/scans", "tok-scan", "canon-scan", scan_body)
+    ss2, sb2 = _raw_http_post(port, "/deployments/d%31/scans", "tok-scan", "canon-scan", scan_body)
+    assert ss1 == 200 and ss2 == 200 and sb1 == sb2
+
+    # Encoded first, decoded second on /deployments/{id}/changes
+    chg_body = b'{"day":4,"criticality":4}'
+    sc1, cb1 = _raw_http_post(port, "/deployments/d%31/changes", "tok-ops", "canon-chg", chg_body)
+    sc2, cb2 = _raw_http_post(port, "/deployments/d1/changes", "tok-ops", "canon-chg", chg_body)
+    assert sc1 == 200 and sc2 == 200 and cb1 == cb2
+
+
+def test_idempotency_body_hash_before_window_sort(srv):
+    url = srv["url"]
+    _reset(url)
+
+    r1 = _post_raw(url, "/deployments/d1/changes", "tok-ops", b'{"day":1,"windows":[3,1]}', "win-order-1")
+    assert r1.status_code == 200
+    assert r1.json()["deployment"]["windows"] == [1, 3]
+
+    # Same window order with reordered object keys replays cleanly.
+    r_replay = _post_raw(url, "/deployments/d1/changes", "tok-ops", b'{"windows":[3,1],"day":1}', "win-order-1")
+    assert r_replay.status_code == 200 and r_replay.json() == r1.json()
+
+    # Semantically equivalent but differently ordered windows list must return 409.
+    r_conflict = _post_raw(url, "/deployments/d1/changes", "tok-ops", b'{"day":1,"windows":[1,3]}', "win-order-1")
+    _err(r_conflict, 409, "idempotency_key_reuse")
+
+
+def test_import_rejects_missing_exposure_even_with_valid_checksum(srv):
+    import hashlib
+    sys.path.insert(0, str(STAGE1_DIR))
+    from versions import canonical_json
+
+    url = srv["url"]
+    _reset(url)
+    assert _post(url, "/releases", "tok-feed", {"package": "libz", "version": "1.0.0", "day": 1}, "ir1").status_code == 201
+    assert _post(url, "/advisories", "tok-feed", {
+        "advisory_id": "A1", "package": "libz",
+        "ranges": [{"introduced": "1.0.0", "fixed": None}],
+        "severity": 80, "likelihood": 200, "day": 1,
+    }, "ia1").status_code == 201
+    assert _post(url, "/deployments/d1/scans", "tok-scan", {"day": 1, "packages": [{"package": "libz", "version": "1.0.0"}]}, "is1").status_code == 200
+
+    summary_before = httpx.get(f"{url}/summary", headers={"Authorization": "Bearer tok-ops"}).json()
+    assert summary_before["open_exposures"] == 1
+
+    doc = httpx.get(f"{url}/_test/export").json()
+    tampered = copy.deepcopy(doc)
+    tampered["payload"]["exposures"] = []
+    tampered["checksum"] = hashlib.sha256(canonical_json(tampered["payload"]).encode("utf-8")).hexdigest()
+
+    _err(httpx.post(f"{url}/_test/import", json=tampered), 422, "validation_failed")
+    assert httpx.get(f"{url}/summary", headers={"Authorization": "Bearer tok-ops"}).json() == summary_before

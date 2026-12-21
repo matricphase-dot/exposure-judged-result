@@ -28,7 +28,7 @@ python -u server.py
 ## Configuration
 
 - `PORT`: TCP port to bind on `0.0.0.0` (default: `8080`).
-- `EXPOSURE_DB`: SQLite database file path (default: `/app/data/exposure.db` in Docker, `./data/exposure.db` if set locally). Data is stored in the writable filesystem layer with WAL journaling and committed before sending any HTTP response so state survives abrupt container restarts (`SIGKILL`).
+- `EXPOSURE_DB`: SQLite database file path (default: `/app/data/exposure.db` in Docker, `./data/exposure.db` if set locally). Data is stored in the writable filesystem layer with WAL journaling (`wal_autocheckpoint=1000`, `journal_size_limit=67108864`) and committed before sending any HTTP response so state survives abrupt container restarts (`SIGKILL`).
 - `EXPOSURE_SQLITE_SYNC`: SQLite `synchronous` pragma (`NORMAL` default for fast sub-ms commits durable across process/`SIGKILL` restarts, or `FULL` for power-loss `fsync`).
 
 ## Health Check

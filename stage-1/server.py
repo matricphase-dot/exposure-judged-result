@@ -213,12 +213,33 @@ class ExposureHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
     server: ExposureHTTPServer
+    _body_consumed: bool = False
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         # Silence per-request stdout logging for speed and clean output.
         return
 
+    def _has_unread_body(self) -> bool:
+        if self._body_consumed:
+            return False
+        if self.headers.get_all("Transfer-Encoding"):
+            return True
+        cl_values = self.headers.get_all("Content-Length")
+        if not cl_values:
+            return False
+        if len(cl_values) != 1:
+            return True
+        raw_cl = cl_values[0].strip()
+        if raw_cl == "0":
+            return False
+        try:
+            return int(raw_cl) != 0
+        except ValueError:
+            return True
+
     def _send_json(self, status: int, json_text: str) -> None:
+        if self._has_unread_body():
+            self.close_connection = True
         data = json_text.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -229,6 +250,8 @@ class ExposureHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _send_empty(self, status: int) -> None:
+        if self._has_unread_body():
+            self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Length", "0")
         if self.close_connection:
@@ -242,8 +265,10 @@ class ExposureHandler(BaseHTTPRequestHandler):
         )
 
     def _read_body_bytes(self) -> bytes:
-        te = self.headers.get("Transfer-Encoding", "")
-        if te.lower() == "chunked":
+        te_values = self.headers.get_all("Transfer-Encoding")
+        if te_values:
+            if len(te_values) != 1 or te_values[0].strip().lower() != "chunked":
+                raise ValidationError("unsupported Transfer-Encoding")
             chunks: list[bytes] = []
             total = 0
             while True:
@@ -274,10 +299,12 @@ class ExposureHandler(BaseHTTPRequestHandler):
                 crlf = self.rfile.readline(4)
                 if crlf not in (b"\r\n", b"\n"):
                     raise ValidationError("malformed chunk terminator")
+            self._body_consumed = True
             return b"".join(chunks)
 
         cl_values = self.headers.get_all("Content-Length")
         if not cl_values:
+            self._body_consumed = True
             return b""
         if len(cl_values) != 1:
             raise ValidationError("duplicate Content-Length header")
@@ -288,10 +315,12 @@ class ExposureHandler(BaseHTTPRequestHandler):
         if length < 0 or length > _MAX_BODY_BYTES:
             raise ValidationError("invalid Content-Length value")
         if length == 0:
+            self._body_consumed = True
             return b""
         data = self.rfile.read(length)
         if len(data) != length:
             raise ValidationError("truncated request body")
+        self._body_consumed = True
         return data
 
     def _authenticate(self) -> tuple[str, str, str | None]:
@@ -321,6 +350,7 @@ class ExposureHandler(BaseHTTPRequestHandler):
         return unquote(raw)
 
     def _handle_request(self, method: str) -> None:
+        self._body_consumed = False
         try:
             split = urlsplit(self.path)
             path = split.path
@@ -376,8 +406,12 @@ class ExposureHandler(BaseHTTPRequestHandler):
                 self._require_roles(role, ("ops",))
                 raw = self._read_body_bytes()
                 idem_key = _validate_idempotency_key(self.headers)
-                parsed = _validate_tokens_body(parse_json_strict(raw))
-                status, resp_json = store.rotate_token(caller_id, idem_key, path, parsed)
+                raw_parsed = parse_json_strict(raw)
+                parsed = _validate_tokens_body(raw_parsed)
+                raw_canon = canonical_json(raw_parsed)
+                status, resp_json = store.rotate_token(
+                    caller_id, idem_key, "/tokens", parsed, raw_body=raw_canon
+                )
                 self._send_json(status, resp_json)
                 return
 
@@ -390,8 +424,12 @@ class ExposureHandler(BaseHTTPRequestHandler):
                 self._require_roles(role, ("feed",))
                 raw = self._read_body_bytes()
                 idem_key = _validate_idempotency_key(self.headers)
-                parsed = _validate_release_body(parse_json_strict(raw))
-                status, resp_json = store.create_release(caller_id, idem_key, path, parsed)
+                raw_parsed = parse_json_strict(raw)
+                parsed = _validate_release_body(raw_parsed)
+                raw_canon = canonical_json(raw_parsed)
+                status, resp_json = store.create_release(
+                    caller_id, idem_key, "/releases", parsed, raw_body=raw_canon
+                )
                 self._send_json(status, resp_json)
                 return
 
@@ -404,8 +442,12 @@ class ExposureHandler(BaseHTTPRequestHandler):
                 self._require_roles(role, ("feed",))
                 raw = self._read_body_bytes()
                 idem_key = _validate_idempotency_key(self.headers)
-                parsed = _validate_advisory_body(parse_json_strict(raw))
-                status, resp_json = store.create_advisory(caller_id, idem_key, path, parsed)
+                raw_parsed = parse_json_strict(raw)
+                parsed = _validate_advisory_body(raw_parsed)
+                raw_canon = canonical_json(raw_parsed)
+                status, resp_json = store.create_advisory(
+                    caller_id, idem_key, "/advisories", parsed, raw_body=raw_canon
+                )
                 self._send_json(status, resp_json)
                 return
 
@@ -422,9 +464,12 @@ class ExposureHandler(BaseHTTPRequestHandler):
                     self._fail_early(404, "not_found", "unknown advisory_id")
                 raw = self._read_body_bytes()
                 idem_key = _validate_idempotency_key(self.headers)
-                parsed = _validate_exploited_body(parse_json_strict(raw))
+                raw_parsed = parse_json_strict(raw)
+                parsed = _validate_exploited_body(raw_parsed)
+                raw_canon = canonical_json(raw_parsed)
+                canon_path = f"/advisories/{adv_id}/exploited"
                 status, resp_json = store.flag_exploited(
-                    caller_id, idem_key, path, adv_id, parsed
+                    caller_id, idem_key, canon_path, adv_id, parsed, raw_body=raw_canon
                 )
                 self._send_json(status, resp_json)
                 return
@@ -457,9 +502,12 @@ class ExposureHandler(BaseHTTPRequestHandler):
                     self._fail_early(404, "not_found", "unknown deployment_id")
                 raw = self._read_body_bytes()
                 idem_key = _validate_idempotency_key(self.headers)
-                parsed = _validate_scan_body(parse_json_strict(raw))
+                raw_parsed = parse_json_strict(raw)
+                parsed = _validate_scan_body(raw_parsed)
+                raw_canon = canonical_json(raw_parsed)
+                canon_path = f"/deployments/{dep_id}/scans"
                 status, resp_json = store.record_scan(
-                    caller_id, idem_key, path, dep_id, parsed
+                    caller_id, idem_key, canon_path, dep_id, parsed, raw_body=raw_canon
                 )
                 self._send_json(status, resp_json)
                 return
@@ -477,9 +525,12 @@ class ExposureHandler(BaseHTTPRequestHandler):
                     self._fail_early(404, "not_found", "unknown deployment_id")
                 raw = self._read_body_bytes()
                 idem_key = _validate_idempotency_key(self.headers)
-                parsed = _validate_change_body(parse_json_strict(raw))
+                raw_parsed = parse_json_strict(raw)
+                parsed = _validate_change_body(raw_parsed)
+                raw_canon = canonical_json(raw_parsed)
+                canon_path = f"/deployments/{dep_id}/changes"
                 status, resp_json = store.change_deployment(
-                    caller_id, idem_key, path, dep_id, parsed
+                    caller_id, idem_key, canon_path, dep_id, parsed, raw_body=raw_canon
                 )
                 self._send_json(status, resp_json)
                 return
@@ -528,8 +579,12 @@ class ExposureHandler(BaseHTTPRequestHandler):
                 self._require_roles(role, ("ops",))
                 raw = self._read_body_bytes()
                 idem_key = _validate_idempotency_key(self.headers)
-                parsed = _validate_plan_body(parse_json_strict(raw))
-                status, resp_json = store.create_plan(caller_id, idem_key, path, parsed)
+                raw_parsed = parse_json_strict(raw)
+                parsed = _validate_plan_body(raw_parsed)
+                raw_canon = canonical_json(raw_parsed)
+                status, resp_json = store.create_plan(
+                    caller_id, idem_key, "/plans", parsed, raw_body=raw_canon
+                )
                 self._send_json(status, resp_json)
                 return
 
