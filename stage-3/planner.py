@@ -46,9 +46,15 @@ PkgKey = tuple[str, str]
 VerKey = tuple[Any, ...]
 CompiledSingleRange = tuple[VerKey | None, VerKey | None]
 ReqTuple = tuple[PkgKey, CompiledSingleRange]
+FlatReq = tuple[PkgKey, VerKey | None, VerKey | None]
+# (idx, vk, reqs_flat, reqs_fs, bucket, dead_holder)
+TargetInfo = tuple[int, VerKey, tuple[FlatReq, ...], frozenset[FlatReq], int, bool]
 # Shared slot key: (ecosystem, package, ver_key) for non-plain;
 # ("plain", package, deployment_id, ver_key) for plain.
 SlotKey = tuple[Any, ...]
+
+_EMPTY_FLAT_REQS: tuple[FlatReq, ...] = ()
+_EMPTY_FS: frozenset[FlatReq] = frozenset()
 
 
 def _window_gap(windows: list[int], day: int) -> int:
@@ -161,9 +167,14 @@ class _DepState:
         "open_by_pkg",
         "_raw_targets",
         "_filtered_targets",
+        "_target_info_cache",
+        "_eq_targets_cache",
+        "_eq_targets_asc_cache",
         "chosen",
         "chosen_ver",
         "_reqs_by_rel",
+        "_reqs_flat_fn",
+        "_bucket_fn",
     )
 
     def __init__(
@@ -172,10 +183,12 @@ class _DepState:
         crit: int,
         gap: int,
         running_vkeys: dict[PkgKey, VerKey],
-        holders_of: dict[PkgKey, list[tuple[PkgKey, CompiledSingleRange]]],
+        holders_of: dict[PkgKey, list[FlatReq]],
         open_by_pkg: dict[PkgKey, dict[str, dict[str, Any]]],
         raw_targets_fn: Any,
         reqs_by_rel: dict[PkgKey, dict[VerKey, list[ReqTuple]]],
+        reqs_flat_fn: Any,
+        bucket_fn: Any,
     ):
         self.dep_id = dep_id
         self.crit = crit
@@ -186,9 +199,14 @@ class _DepState:
         self.open_by_pkg = open_by_pkg
         self._raw_targets = raw_targets_fn
         self._filtered_targets: dict[PkgKey, list[VerKey]] = {}
+        self._target_info_cache: dict[PkgKey, list[TargetInfo]] = {}
+        self._eq_targets_cache: dict[PkgKey, list[TargetInfo]] = {}
+        self._eq_targets_asc_cache: dict[PkgKey, list[TargetInfo]] = {}
         self.chosen: dict[PkgKey, VerKey] = {}
         self.chosen_ver = 0
         self._reqs_by_rel = reqs_by_rel
+        self._reqs_flat_fn = reqs_flat_fn
+        self._bucket_fn = bucket_fn
 
     def targets(self, pk: PkgKey) -> list[VerKey]:
         """Strictly newer non-yanked releases of `pk` that are locally feasible on this deployment."""
@@ -236,18 +254,74 @@ class _DepState:
         self._filtered_targets[pk] = feasible
         return feasible
 
+    def target_infos(self, pk: PkgKey) -> list[TargetInfo]:
+        """Cached per-target metadata ordered oldest->newest."""
+        cached = self._target_info_cache.get(pk)
+        if cached is not None:
+            return cached
+        cands = self.targets(pk)
+        if not cands:
+            self._target_info_cache[pk] = []
+            return []
+        hlist = self.holders_of.get(pk)
+        dead_holders: list[tuple[VerKey | None, VerKey | None]] | None = None
+        if hlist:
+            dh: list[tuple[VerKey | None, VerKey | None]] = []
+            for h_pk, i_k, f_k in hlist:
+                if not self.targets(h_pk):
+                    dh.append((i_k, f_k))
+            if dh:
+                dead_holders = dh
+        reqs_flat_fn = self._reqs_flat_fn
+        bucket_fn = self._bucket_fn
+        infos: list[TargetInfo] = []
+        for idx, vk in enumerate(cands):
+            rf, rfs = reqs_flat_fn(pk, vk)
+            bkt = bucket_fn(pk, vk)
+            dead = False
+            if dead_holders is not None:
+                for i_k, f_k in dead_holders:
+                    if (i_k is not None and vk < i_k) or (f_k is not None and vk >= f_k):
+                        dead = True
+                        break
+            infos.append((idx, vk, rf, rfs, bkt, dead))
+        self._target_info_cache[pk] = infos
+        return infos
+
+    def eq_targets(self, pk: PkgKey, prefer_newest: bool = True) -> list[TargetInfo]:
+        """Dead-holder-pruned targets collapsed by exact (bucket, outgoing_reqs) equivalence.
+        Safe when `open_shared` is empty (every version has identical slot cost)."""
+        cache = self._eq_targets_cache if prefer_newest else self._eq_targets_asc_cache
+        cached = cache.get(pk)
+        if cached is not None:
+            return cached
+        infos = self.target_infos(pk)
+        if not infos:
+            cache[pk] = []
+            return []
+        seen_cls: set[tuple[int, frozenset[FlatReq]]] = set()
+        out: list[TargetInfo] = []
+        it = reversed(infos) if prefer_newest else iter(infos)
+        for info in it:
+            if info[5]:  # dead_holder
+                continue
+            cls = (info[4], info[3])
+            if cls in seen_cls:
+                continue
+            seen_cls.add(cls)
+            out.append(info)
+        cache[pk] = out
+        return out
+
     def has_broken_reqs(self, combined: dict[PkgKey, VerKey]) -> bool:
         """Fast boolean check: True iff any requirement of or on `combined` fails."""
         running = self.running_vkeys
-        reqs_by_rel = self._reqs_by_rel
+        reqs_flat_fn = self._reqs_flat_fn
         for holder_pk, holder_vk in combined.items():
-            pm = reqs_by_rel.get(holder_pk)
-            if pm is None:
+            rf = reqs_flat_fn(holder_pk, holder_vk)[0]
+            if not rf:
                 continue
-            reqs = pm.get(holder_vk)
-            if not reqs:
-                continue
-            for dep_pk, (intro_k, fixed_k) in reqs:
+            for dep_pk, intro_k, fixed_k in rf:
                 dep_vk = combined.get(dep_pk)
                 if dep_vk is None:
                     dep_vk = running.get(dep_pk)
@@ -262,7 +336,7 @@ class _DepState:
             hlist = holders_of.get(dep_pk)
             if not hlist:
                 continue
-            for holder_pk, (intro_k, fixed_k) in hlist:
+            for holder_pk, intro_k, fixed_k in hlist:
                 if holder_pk in combined:
                     continue
                 if intro_k is not None and dep_vk < intro_k:
@@ -270,48 +344,6 @@ class _DepState:
                 if fixed_k is not None and dep_vk >= fixed_k:
                     return True
         return False
-
-    def broken_reqs(
-        self,
-        combined: dict[PkgKey, VerKey],
-    ) -> list[tuple[PkgKey, PkgKey, CompiledSingleRange]]:
-        """All requirements of or on any package in `combined` that do not hold."""
-        running = self.running_vkeys
-        reqs_by_rel = self._reqs_by_rel
-        broken: list[tuple[PkgKey, PkgKey, CompiledSingleRange]] = []
-        for holder_pk, holder_vk in combined.items():
-            pm = reqs_by_rel.get(holder_pk)
-            if pm is None:
-                continue
-            reqs = pm.get(holder_vk)
-            if not reqs:
-                continue
-            for dep_pk, crng in reqs:
-                dep_vk = combined.get(dep_pk)
-                if dep_vk is None:
-                    dep_vk = running.get(dep_pk)
-                if dep_vk is None:
-                    broken.append((holder_pk, dep_pk, crng))
-                    continue
-                intro_k, fixed_k = crng
-                if (intro_k is not None and dep_vk < intro_k) or (
-                    fixed_k is not None and dep_vk >= fixed_k
-                ):
-                    broken.append((holder_pk, dep_pk, crng))
-        holders_of = self.holders_of
-        for dep_pk, dep_vk in combined.items():
-            hlist = holders_of.get(dep_pk)
-            if not hlist:
-                continue
-            for holder_pk, crng in hlist:
-                if holder_pk in combined:
-                    continue
-                intro_k, fixed_k = crng
-                if (intro_k is not None and dep_vk < intro_k) or (
-                    fixed_k is not None and dep_vk >= fixed_k
-                ):
-                    broken.append((holder_pk, dep_pk, crng))
-        return broken
 
     def rule3_ok_with(self, extra: dict[PkgKey, VerKey]) -> bool:
         """True iff `self.chosen | extra` has no duplicate package and satisfies Rule 3."""
@@ -329,8 +361,12 @@ class _DepState:
 class _BundleAction:
     __slots__ = (
         "dep_id",
+        "dep_state",
         "bundle",
         "sig",
+        "rem_sig",
+        "rem_sig_ver",
+        "is_plain_only",
         "plain_count",
         "priority",
         "today_saving",
@@ -342,6 +378,7 @@ class _BundleAction:
     def __init__(
         self,
         dep_id: str,
+        dep_state: _DepState,
         bundle: dict[PkgKey, VerKey],
         sig: frozenset[SlotKey],
         plain_count: int,
@@ -350,8 +387,12 @@ class _BundleAction:
         closed_count: int,
     ):
         self.dep_id = dep_id
+        self.dep_state = dep_state
         self.bundle = bundle
         self.sig = sig
+        self.rem_sig = sig
+        self.rem_sig_ver = 0
+        self.is_plain_only = not sig
         self.plain_count = plain_count
         self.priority = priority
         self.today_saving = today_saving
@@ -388,6 +429,58 @@ def build_plan(
     pkg_new_unit_cost: dict[PkgKey, dict[int, tuple[list[float], list[float], list[int]]]] = {}
     dep_gap_cache: dict[tuple[int, ...], int] = {}
     raw_targets_cache: dict[tuple[PkgKey, VerKey], list[VerKey]] = {}
+    reqs_flat_cache: dict[tuple[PkgKey, VerKey], tuple[tuple[FlatReq, ...], frozenset[FlatReq]]] = {}
+    bucket_cache: dict[tuple[PkgKey, VerKey], int] = {}
+
+    # Precompute global sorted requirement boundary keys per target package.
+    # Two versions of `pk` with the same bisect_right(bounds, vk) satisfy the exact
+    # same subset of ALL requirements in `requires_by_release`.
+    _bounds_sets: dict[PkgKey, set[VerKey]] = {}
+    for _pm in requires_by_release.values():
+        for _rlist in _pm.values():
+            for _dpk, (_ik, _fk) in _rlist:
+                if _ik is not None or _fk is not None:
+                    _bs = _bounds_sets.get(_dpk)
+                    if _bs is None:
+                        _bs = set()
+                        _bounds_sets[_dpk] = _bs
+                    if _ik is not None:
+                        _bs.add(_ik)
+                    if _fk is not None:
+                        _bs.add(_fk)
+    req_bounds: dict[PkgKey, list[VerKey]] = {
+        _pk: sorted(_bs) for _pk, _bs in _bounds_sets.items()
+    }
+    _empty_flat_pair = (_EMPTY_FLAT_REQS, _EMPTY_FS)
+    _bisect_right = bisect.bisect_right
+
+    def reqs_flat(pk: PkgKey, vk: VerKey) -> tuple[tuple[FlatReq, ...], frozenset[FlatReq]]:
+        ck = (pk, vk)
+        cached = reqs_flat_cache.get(ck)
+        if cached is not None:
+            return cached
+        pm = requires_by_release.get(pk)
+        if not pm:
+            reqs_flat_cache[ck] = _empty_flat_pair
+            return _empty_flat_pair
+        rlist = pm.get(vk)
+        if not rlist:
+            reqs_flat_cache[ck] = _empty_flat_pair
+            return _empty_flat_pair
+        tup = tuple((dpk, ik, fk) for dpk, (ik, fk) in rlist)
+        pair = (tup, frozenset(tup))
+        reqs_flat_cache[ck] = pair
+        return pair
+
+    def ver_bucket(pk: PkgKey, vk: VerKey) -> int:
+        ck = (pk, vk)
+        cached = bucket_cache.get(ck)
+        if cached is not None:
+            return cached
+        bounds = req_bounds.get(pk)
+        b = _bisect_right(bounds, vk) if bounds else 0
+        bucket_cache[ck] = b
+        return b
 
     empty_reqs: list[ReqTuple] = []
 
@@ -414,6 +507,10 @@ def build_plan(
         pkg_new_unit_cost[pk] = {}
         return res
 
+    # Fast set of non-yanked released version keys per package (for cross-dep warm starts).
+    pkg_nonyanked_set: dict[PkgKey, set[VerKey]] = {}
+    global_p1_sols: dict[tuple[PkgKey, VerKey], list[dict[PkgKey, VerKey]]] = {}
+
     def get_pkg_rels(pk: PkgKey) -> tuple[list[tuple[VerKey, str, int]], dict[VerKey, int]]:
         cached = pkg_sorted_rels.get(pk)
         if cached is not None:
@@ -424,6 +521,7 @@ def build_plan(
         compiled = [adv["_compiled_ranges"] for adv in adv_list]
         entries: list[tuple[VerKey, str, int]] = []
         rmap: dict[VerKey, int] = {}
+        nyset: set[VerKey] = set()
         if rels:
             for vkey, vstr in sorted(rels.items()):
                 if yanked and vkey in yanked:
@@ -434,9 +532,11 @@ def build_plan(
                         mask |= 1 << idx
                 entries.append((vkey, vstr, mask))
                 rmap[vkey] = mask
+                nyset.add(vkey)
         pkg_sorted_rels[pk] = entries
         pkg_sorted_vkeys[pk] = [e[0] for e in entries]
         pkg_rel_mask[pk] = rmap
+        pkg_nonyanked_set[pk] = nyset
         return entries, rmap
 
     def raw_targets(pk: PkgKey, running_vk: VerKey) -> list[VerKey]:
@@ -533,6 +633,8 @@ def build_plan(
         dep_pkg_cur_cost[ck] = res
         return res
 
+    dep_pkg_mask_gain: dict[tuple[str, PkgKey, int], tuple[float, float, float, int]] = {}
+
     def bundle_gain(ds: _DepState, bundle: dict[PkgKey, VerKey]) -> tuple[float, float, int]:
         """Return (priority, today_saving, closed_count) across all packages in `bundle`."""
         total_gap_s = 0.0
@@ -540,11 +642,22 @@ def build_plan(
         total_today_s = 0.0
         total_closed = 0
         crit = ds.crit
+        dep_id = ds.dep_id
         for pk, vk in bundle.items():
-            open_mask, cur_g, cur_n, cur_t, og, on, ot = get_cur_pkg_cost(ds, pk)
             _, rmap = get_pkg_rels(pk)
             tmask = rmap.get(vk, 0)
+            mgk = (dep_id, pk, tmask)
+            cached_mg = dep_pkg_mask_gain.get(mgk)
+            if cached_mg is not None:
+                gs, ns, ts, cc = cached_mg
+                total_gap_s += gs
+                total_next_s += ns
+                total_today_s += ts
+                total_closed += cc
+                continue
+            open_mask, cur_g, cur_n, cur_t, og, on, ot = get_cur_pkg_cost(ds, pk)
             if open_mask == 0 and tmask == 0:
+                dep_pkg_mask_gain[mgk] = (0.0, 0.0, 0.0, 0)
                 continue
             base_g, base_n, base_t = get_new_unit_costs(pk, ds.gap)
             new_g = 0.0
@@ -554,14 +667,24 @@ def build_plan(
             while tm:
                 lsb = tm & -tm
                 i = lsb.bit_length() - 1
-                new_g += og[i] if i in og else base_g[i]
-                new_n += on[i] if i in on else base_n[i]
-                new_t += ot[i] if i in ot else base_t[i]
+                if i in og:
+                    new_g += og[i]
+                    new_n += on[i]
+                    new_t += ot[i]
+                else:
+                    new_g += base_g[i]
+                    new_n += base_n[i]
+                    new_t += base_t[i]
                 tm ^= lsb
-            total_gap_s += crit * (cur_g - new_g)
-            total_next_s += crit * (cur_n - new_n)
-            total_today_s += float(crit * (cur_t - new_t))
-            total_closed += (open_mask & ~tmask).bit_count()
+            gs = crit * (cur_g - new_g)
+            ns = crit * (cur_n - new_n)
+            ts = float(crit * (cur_t - new_t))
+            cc = (open_mask & ~tmask).bit_count()
+            dep_pkg_mask_gain[mgk] = (gs, ns, ts, cc)
+            total_gap_s += gs
+            total_next_s += ns
+            total_today_s += ts
+            total_closed += cc
         priority = total_gap_s * ds.gap_factor + 0.02 * total_next_s
         return priority, total_today_s, total_closed
 
@@ -588,50 +711,79 @@ def build_plan(
             return None
 
         running = ds.running_vkeys
+        holders_of = ds.holders_of
+        tcache = ds._filtered_targets
+        no_open_shared = not open_shared
         seen: set[frozenset[tuple[PkgKey, VerKey]]] = set()
         nodes = 0
         slot_hit = False
 
-        def valid_repair_targets(
+        # Mutable working state with push/pop undo to eliminate per-node dict copies.
+        extra: dict[PkgKey, VerKey] = dict(seed_extra)
+        combined: dict[PkgKey, VerKey] = {**chosen, **seed_extra} if chosen else dict(seed_extra)
+        comb_reqs: dict[PkgKey, tuple[FlatReq, ...]] = {
+            pk: reqs_flat(pk, vk)[0] for pk, vk in combined.items()
+        }
+        # Map dep_pk -> list of (holder_pk, intro_k, fixed_k) required by upgraded packages in `combined`.
+        comb_incoming: dict[PkgKey, list[FlatReq]] = {}
+        for h_pk, rf in comb_reqs.items():
+            for d_pk, d_i, d_f in rf:
+                lst = comb_incoming.get(d_pk)
+                if lst is None:
+                    comb_incoming[d_pk] = [(h_pk, d_i, d_f)]
+                else:
+                    lst.append((h_pk, d_i, d_f))
+
+        init_new_shared: set[SlotKey] = set()
+        init_plain = 0
+        for pk, vk in seed_extra.items():
+            if pk[0] == "plain":
+                init_plain += 1
+            else:
+                sk = (pk[0], pk[1], vk)
+                if sk not in open_shared:
+                    init_new_shared.add(sk)
+
+        def collect_repair_options(
             pk: PkgKey,
-            crng: CompiledSingleRange | None,
-            combined: dict[PkgKey, VerKey],
+            c_i: VerKey | None,
+            c_f: VerKey | None,
+            used: int,
             cur_new_shared: set[SlotKey],
-            cur_plain: int,
-            out: list[tuple[int, int, PkgKey, VerKey]],
+            out: list[tuple[int, int, PkgKey, VerKey, tuple[FlatReq, ...]]],
         ) -> None:
             nonlocal slot_hit
             if pk not in running or pk in combined:
                 return
-            cands = ds.targets(pk)
-            if not cands:
-                return
             is_plain = pk[0] == "plain"
-            used = len(cur_new_shared) + cur_plain
             if is_plain and used >= max_extra_slots:
-                slot_hit = True
-                return
-            eco, pname = pk
-            pm_pk = requires_by_release.get(pk)
-            c_i, c_f = crng if crng is not None else (None, None)
-            for idx, vk in enumerate(cands):
-                if c_i is not None and vk < c_i:
-                    continue
-                if c_f is not None and vk >= c_f:
-                    continue
-                if is_plain:
-                    inc = 1
-                else:
-                    sk = (eco, pname, vk)
-                    inc = 0 if (sk in open_shared or sk in cur_new_shared) else 1
-                if used + inc > max_extra_slots:
+                # Only count as slot-limited if at least one Rule 3-viable target exists.
+                if ds.eq_targets(pk, prefer_newest):
                     slot_hit = True
-                    continue
-                if pm_pk is not None:
-                    reqs_vk = pm_pk.get(vk)
-                    if reqs_vk:
+                return
+            inc_reqs = comb_incoming.get(pk)
+            if no_open_shared:
+                infos = ds.eq_targets(pk, prefer_newest)
+                eco, pname = pk
+                for idx, vk, rf, _rfs, _bkt, _dead in infos:
+                    if c_i is not None and vk < c_i:
+                        continue
+                    if c_f is not None and vk >= c_f:
+                        continue
+                    if used + 1 > max_extra_slots:
+                        slot_hit = True
+                        continue
+                    if inc_reqs:
                         compat = True
-                        for dep_pk, (d_i, d_f) in reqs_vk:
+                        for _h_pk, h_i, h_f in inc_reqs:
+                            if (h_i is not None and vk < h_i) or (h_f is not None and vk >= h_f):
+                                compat = False
+                                break
+                        if not compat:
+                            continue
+                    if rf:
+                        compat = True
+                        for dep_pk, d_i, d_f in rf:
                             d_vk = combined.get(dep_pk)
                             if d_vk is not None and (
                                 (d_i is not None and d_vk < d_i)
@@ -641,10 +793,58 @@ def build_plan(
                                 break
                         if not compat:
                             continue
-                out.append((inc, -idx if prefer_newest else idx, pk, vk))
+                    out.append((1, -idx if prefer_newest else idx, pk, vk, rf))
+            else:
+                infos = ds.target_infos(pk)
+                if not infos:
+                    return
+                eco, pname = pk
+                seen_cls: set[tuple[int, int, frozenset[FlatReq]]] = set()
+                it = reversed(infos) if prefer_newest else iter(infos)
+                for idx, vk, rf, rfs, bkt, dead in it:
+                    if dead:
+                        continue
+                    if c_i is not None and vk < c_i:
+                        continue
+                    if c_f is not None and vk >= c_f:
+                        continue
+                    if is_plain:
+                        inc = 1
+                    else:
+                        sk = (eco, pname, vk)
+                        inc = 0 if (sk in open_shared or sk in cur_new_shared) else 1
+                    cls = (inc, bkt, rfs)
+                    if cls in seen_cls:
+                        continue
+                    if used + inc > max_extra_slots:
+                        slot_hit = True
+                        continue
+                    if inc_reqs:
+                        compat = True
+                        for _h_pk, h_i, h_f in inc_reqs:
+                            if (h_i is not None and vk < h_i) or (h_f is not None and vk >= h_f):
+                                compat = False
+                                break
+                        if not compat:
+                            seen_cls.add(cls)
+                            continue
+                    if rf:
+                        compat = True
+                        for dep_pk, d_i, d_f in rf:
+                            d_vk = combined.get(dep_pk)
+                            if d_vk is not None and (
+                                (d_i is not None and d_vk < d_i)
+                                or (d_f is not None and d_vk >= d_f)
+                            ):
+                                compat = False
+                                break
+                        if not compat:
+                            seen_cls.add(cls)
+                            continue
+                    seen_cls.add(cls)
+                    out.append((inc, -idx if prefer_newest else idx, pk, vk, rf))
 
         def search(
-            extra: dict[PkgKey, VerKey],
             cur_new_shared: set[SlotKey],
             cur_plain: int,
         ) -> dict[PkgKey, VerKey] | None:
@@ -659,21 +859,136 @@ def build_plan(
                     return None
                 seen.add(state_key)
 
-            combined = {**chosen, **extra} if chosen else extra
-            broken = ds.broken_reqs(combined)
-            if not broken:
-                return extra
+            # Inline broken-reqs scan with instant double-fixed / dead-holder / forced-slot UNSAT exits.
+            broken: list[tuple[PkgKey, PkgKey, VerKey | None, VerKey | None]] | None = None
+            forced_slots = 0
+            forced_pkgs: set[PkgKey] | None = None
+            forced_bounds: dict[PkgKey, list[Any]] | None = None
+            used = len(cur_new_shared) + cur_plain
+            rem = max_extra_slots - used
+
+            for holder_pk, rf in comb_reqs.items():
+                if not rf:
+                    continue
+                for dep_pk, intro_k, fixed_k in rf:
+                    dep_vk = combined.get(dep_pk)
+                    if dep_vk is not None:
+                        if (intro_k is not None and dep_vk < intro_k) or (
+                            fixed_k is not None and dep_vk >= fixed_k
+                        ):
+                            return None  # Both holder_pk and dep_pk are already fixed.
+                        continue
+                    dep_vk = running.get(dep_pk)
+                    if dep_vk is None:
+                        return None  # Missing target and holder_pk is already fixed.
+                    if (intro_k is not None and dep_vk < intro_k) or (
+                        fixed_k is not None and dep_vk >= fixed_k
+                    ):
+                        # holder_pk is fixed -> dep_pk is FORCED to be upgraded.
+                        dtargs = tcache.get(dep_pk)
+                        if dtargs is None:
+                            dtargs = ds.targets(dep_pk)
+                        if not dtargs:
+                            return None
+                        if forced_pkgs is None:
+                            forced_pkgs = set()
+                            forced_bounds = {}
+                        if dep_pk not in forced_pkgs:
+                            forced_pkgs.add(dep_pk)
+                            if no_open_shared or dep_pk[0] == "plain":
+                                forced_slots += 1
+                                if forced_slots > rem:
+                                    return None
+                            else:
+                                # Sound lower bound: count 1 iff no target in open_shared satisfies [intro_k, fixed_k).
+                                eco_d, pkg_d = dep_pk
+                                has_free = False
+                                for _tvk in dtargs:
+                                    if (eco_d, pkg_d, _tvk) in open_shared:
+                                        if (intro_k is None or _tvk >= intro_k) and (
+                                            fixed_k is None or _tvk < fixed_k
+                                        ):
+                                            has_free = True
+                                            break
+                                if not has_free:
+                                    forced_slots += 1
+                                    if forced_slots > rem:
+                                        return None
+                        # Check intersection conflict of required bounds on forced dep_pk.
+                        assert forced_bounds is not None
+                        fb = forced_bounds.get(dep_pk)
+                        if fb is None:
+                            forced_bounds[dep_pk] = [intro_k, fixed_k]
+                        else:
+                            if intro_k is not None and (fb[0] is None or intro_k > fb[0]):
+                                fb[0] = intro_k
+                            if fixed_k is not None and (fb[1] is None or fixed_k < fb[1]):
+                                fb[1] = fixed_k
+                            if fb[0] is not None and fb[1] is not None and fb[0] >= fb[1]:
+                                return None
+                        if broken is None:
+                            broken = [(holder_pk, dep_pk, intro_k, fixed_k)]
+                        else:
+                            broken.append((holder_pk, dep_pk, intro_k, fixed_k))
+
+            for dep_pk, dep_vk in combined.items():
+                hlist = holders_of.get(dep_pk)
+                if not hlist:
+                    continue
+                for holder_pk, intro_k, fixed_k in hlist:
+                    if holder_pk in combined:
+                        continue
+                    if (intro_k is not None and dep_vk < intro_k) or (
+                        fixed_k is not None and dep_vk >= fixed_k
+                    ):
+                        # dep_pk is fixed -> holder_pk is FORCED to be upgraded.
+                        htargs = tcache.get(holder_pk)
+                        if htargs is None:
+                            htargs = ds.targets(holder_pk)
+                        if not htargs:
+                            return None  # dep_pk fixed, holder_pk cannot be upgraded.
+                        if forced_pkgs is None:
+                            forced_pkgs = set()
+                            forced_bounds = {}
+                        if holder_pk not in forced_pkgs:
+                            forced_pkgs.add(holder_pk)
+                            if no_open_shared or holder_pk[0] == "plain":
+                                forced_slots += 1
+                                if forced_slots > rem:
+                                    return None
+                            else:
+                                eco_h, pkg_h = holder_pk
+                                has_free = False
+                                for _tvk in htargs:
+                                    if (eco_h, pkg_h, _tvk) in open_shared:
+                                        has_free = True
+                                        break
+                                if not has_free:
+                                    forced_slots += 1
+                                    if forced_slots > rem:
+                                        return None
+                        if broken is None:
+                            broken = [(holder_pk, dep_pk, intro_k, fixed_k)]
+                        else:
+                            broken.append((holder_pk, dep_pk, intro_k, fixed_k))
+
+            if broken is None:
+                return dict(extra)
 
             # MRV: pick the broken requirement with the fewest valid repair options.
-            best_options: list[tuple[int, int, PkgKey, VerKey]] | None = None
-            for holder_pk, dep_pk, crng in broken:
-                opts: list[tuple[int, int, PkgKey, VerKey]] = []
-                valid_repair_targets(
-                    dep_pk, crng, combined, cur_new_shared, cur_plain, opts
-                )
-                valid_repair_targets(
-                    holder_pk, None, combined, cur_new_shared, cur_plain, opts
-                )
+            best_options: list[tuple[int, int, PkgKey, VerKey, tuple[FlatReq, ...]]] | None = None
+            for holder_pk, dep_pk, i_k, f_k in broken:
+                if forced_bounds is not None:
+                    fb = forced_bounds.get(dep_pk)
+                    if fb is not None:
+                        di_k, df_k = fb[0], fb[1]
+                    else:
+                        di_k, df_k = i_k, f_k
+                else:
+                    di_k, df_k = i_k, f_k
+                opts: list[tuple[int, int, PkgKey, VerKey, tuple[FlatReq, ...]]] = []
+                collect_repair_options(dep_pk, di_k, df_k, used, cur_new_shared, opts)
+                collect_repair_options(holder_pk, None, None, used, cur_new_shared, opts)
                 if not opts:
                     return None
                 if best_options is None or len(opts) < len(best_options):
@@ -684,30 +999,42 @@ def build_plan(
             assert best_options is not None
             if len(best_options) > 1:
                 best_options.sort()
-            for _inc, _oi, r_pk, r_vk in best_options:
-                nxt_extra = {**extra, r_pk: r_vk}
-                if r_pk[0] == "plain":
-                    found = search(nxt_extra, cur_new_shared, cur_plain + 1)
-                else:
-                    sk = (r_pk[0], r_pk[1], r_vk)
-                    if sk in open_shared or sk in cur_new_shared:
-                        found = search(nxt_extra, cur_new_shared, cur_plain)
+            for _inc, _oi, r_pk, r_vk, r_rf in best_options:
+                extra[r_pk] = r_vk
+                combined[r_pk] = r_vk
+                comb_reqs[r_pk] = r_rf
+                if r_rf:
+                    for d_pk, d_i, d_f in r_rf:
+                        lst = comb_incoming.get(d_pk)
+                        if lst is None:
+                            comb_incoming[d_pk] = [(r_pk, d_i, d_f)]
+                        else:
+                            lst.append((r_pk, d_i, d_f))
+                try:
+                    if r_pk[0] == "plain":
+                        found = search(cur_new_shared, cur_plain + 1)
                     else:
-                        found = search(nxt_extra, cur_new_shared | {sk}, cur_plain)
-                if found is not None:
-                    return found
+                        sk = (r_pk[0], r_pk[1], r_vk)
+                        if sk in open_shared or sk in cur_new_shared:
+                            found = search(cur_new_shared, cur_plain)
+                        else:
+                            cur_new_shared.add(sk)
+                            try:
+                                found = search(cur_new_shared, cur_plain)
+                            finally:
+                                cur_new_shared.remove(sk)
+                    if found is not None:
+                        return found
+                finally:
+                    if r_rf:
+                        for d_pk, _d_i, _d_f in r_rf:
+                            comb_incoming[d_pk].pop()
+                    del comb_reqs[r_pk]
+                    del combined[r_pk]
+                    del extra[r_pk]
             return None
 
-        init_new_shared: set[SlotKey] = set()
-        init_plain = 0
-        for pk, vk in seed_extra.items():
-            if pk[0] == "plain":
-                init_plain += 1
-            else:
-                sk = (pk[0], pk[1], vk)
-                if sk not in open_shared:
-                    init_new_shared.add(sk)
-        result = search(seed_extra, init_new_shared, init_plain)
+        result = search(init_new_shared, init_plain)
         if result is None and slot_limited_out is not None and slot_hit:
             slot_limited_out[0] = True
         return result
@@ -729,11 +1056,15 @@ def build_plan(
         running_vkeys: dict[PkgKey, VerKey] = {
             pk: parse_version(pk[0], ver) for pk, ver in running_pkgs.items()
         }
-        holders_of: dict[PkgKey, list[tuple[PkgKey, CompiledSingleRange]]] = {}
+        holders_of: dict[PkgKey, list[FlatReq]] = {}
         for holder_pk, holder_vk in running_vkeys.items():
-            for dep_pk, crng in reqs_of(holder_pk, holder_vk):
+            for dep_pk, i_k, f_k in reqs_flat(holder_pk, holder_vk)[0]:
                 if dep_pk in running_vkeys:
-                    holders_of.setdefault(dep_pk, []).append((holder_pk, crng))
+                    hlist = holders_of.get(dep_pk)
+                    if hlist is None:
+                        holders_of[dep_pk] = [(holder_pk, i_k, f_k)]
+                    else:
+                        hlist.append((holder_pk, i_k, f_k))
 
         open_by_pkg: dict[PkgKey, dict[str, dict[str, Any]]] = {}
         for aid, exp in dep_exps.items():
@@ -754,6 +1085,8 @@ def build_plan(
             open_by_pkg=open_by_pkg,
             raw_targets_fn=raw_targets,
             reqs_by_rel=requires_by_release,
+            reqs_flat_fn=reqs_flat,
+            bucket_fn=ver_bucket,
         )
 
     if not dep_states:
@@ -798,48 +1131,56 @@ def build_plan(
         hlist = ds.holders_of.get(pk)
         if not hlist:
             return False
-        for holder_pk, (i_k, f_k) in hlist:
+        for holder_pk, i_k, f_k in hlist:
             if (i_k is not None and vk < i_k) or (f_k is not None and vk >= f_k):
                 if not ds.targets(holder_pk):
                     return True
         return False
+
+    dep_comp_cache: dict[tuple[str, PkgKey], tuple[bool, Any]] = {}
 
     def solve_p1_cached(
         ds: _DepState, pk: PkgKey, vk: VerKey, max_k: int, node_lim: int
     ) -> dict[PkgKey, VerKey] | None:
         if dead_holder_blocks(ds, pk, vk):
             return None
-        running = ds.running_vkeys
-        holders_of = ds.holders_of
-        visited: set[PkgKey] = {pk}
-        stack: list[PkgKey] = [pk]
-        comp_items: list[tuple[PkgKey, VerKey | None]] = []
-        too_big = False
-        while stack:
-            u = stack.pop()
-            uv = running.get(u)
-            if uv is None:
-                comp_items.append((u, None))
-                continue
-            comp_items.append((u, uv))
-            if len(visited) > 16:
-                too_big = True
-                break
-            hlist = holders_of.get(u)
-            if hlist:
-                for h_pk, _cr in hlist:
-                    if h_pk not in visited:
-                        visited.add(h_pk)
-                        stack.append(h_pk)
-            for d_pk in all_out_deps(u, uv):
-                if d_pk not in visited:
-                    visited.add(d_pk)
-                    stack.append(d_pk)
+        dck = (ds.dep_id, pk)
+        cached_comp = dep_comp_cache.get(dck)
+        if cached_comp is None:
+            running = ds.running_vkeys
+            holders_of = ds.holders_of
+            visited: set[PkgKey] = {pk}
+            stack: list[PkgKey] = [pk]
+            comp_items: list[tuple[PkgKey, VerKey | None]] = []
+            too_big = False
+            while stack:
+                u = stack.pop()
+                uv = running.get(u)
+                if uv is None:
+                    comp_items.append((u, None))
+                    continue
+                comp_items.append((u, uv))
+                if len(visited) > 16:
+                    too_big = True
+                    break
+                hlist = holders_of.get(u)
+                if hlist:
+                    for h_pk, _ik, _fk in hlist:
+                        if h_pk not in visited:
+                            visited.add(h_pk)
+                            stack.append(h_pk)
+                for d_pk in all_out_deps(u, uv):
+                    if d_pk not in visited:
+                        visited.add(d_pk)
+                        stack.append(d_pk)
+            cached_comp = (too_big, None if too_big else frozenset(comp_items))
+            dep_comp_cache[dck] = cached_comp
+        too_big, comp_fs = cached_comp
         if too_big:
             return solve_bundle(
                 ds, {pk: vk}, set(), max_k, prefer_newest=True, node_limit=node_lim
             )
-        ck = (pk, vk, max_k, node_lim, frozenset(comp_items))
+        ck = (pk, vk, max_k, node_lim, comp_fs)
         if ck in p1_bundle_cache:
             return p1_bundle_cache[ck]
         sol = solve_bundle(
@@ -868,6 +1209,7 @@ def build_plan(
         actions.append(
             _BundleAction(
                 dep_id=ds.dep_id,
+                dep_state=ds,
                 bundle=bundle,
                 sig=frozenset(sig_set),
                 plain_count=plain_cnt,
@@ -876,6 +1218,39 @@ def build_plan(
                 closed_count=cc,
             )
         )
+
+    def try_global_warm_start(ds: _DepState, pk: PkgKey, vk: VerKey) -> dict[PkgKey, VerKey] | None:
+        cands = global_p1_sols.get((pk, vk))
+        if not cands:
+            return None
+        running = ds.running_vkeys
+        for prev_sol in cands:
+            if len(prev_sol) > slots:
+                continue
+            ok = True
+            for spk, svk in prev_sol.items():
+                rv = running.get(spk)
+                if rv is None or svk <= rv:
+                    ok = False
+                    break
+                nyset = pkg_nonyanked_set.get(spk)
+                if nyset is None:
+                    get_pkg_rels(spk)
+                    nyset = pkg_nonyanked_set[spk]
+                if svk not in nyset:
+                    ok = False
+                    break
+            if ok and not ds.has_broken_reqs(prev_sol):
+                return prev_sol
+        return None
+
+    def record_global_sol(pk: PkgKey, vk: VerKey, sol: dict[PkgKey, VerKey]) -> None:
+        gk = (pk, vk)
+        lst = global_p1_sols.get(gk)
+        if lst is None:
+            global_p1_sols[gk] = [sol]
+        elif len(lst) < 4 and sol not in lst:
+            lst.append(sol)
 
     for dep_id, ds in dep_states.items():
         for pk in sorted(ds.open_by_pkg.keys()):
@@ -897,7 +1272,20 @@ def build_plan(
                     continue
                 closing_by_mask.setdefault(tmask, []).append(vk)
 
-            for tmask, vlist in closing_by_mask.items():
+            # Track exact (bucket, reqs_fs) equivalence classes across ALL tmasks for (ds, pk)
+            # so we never solve an equivalent target version twice on the same deployment.
+            is_plain = pk[0] == "plain"
+            pcls_sol_cache: dict[tuple[int, frozenset[FlatReq]], dict[PkgKey, VerKey] | None] = {}
+            dp_sol_cache: list[dict[PkgKey, VerKey]] = []
+            dp_failed_cls = 0
+            # Order closing masks by most exposures closed first, then newest candidate.
+            ordered_masks = sorted(
+                closing_by_mask.items(),
+                key=lambda kv: ((open_mask & ~kv[0]).bit_count(), kv[1][0]),
+                reverse=True,
+            )
+
+            for tmask, vlist in ordered_masks:
                 # 1. Record direct (1-upgrade) valid versions (newest first).
                 found_direct = False
                 for vk in vlist:
@@ -913,46 +1301,109 @@ def build_plan(
                     tried = 0
                     found_any_bundle = False
                     for vk in probe:
-                        tried += 1
-                        if found_any_bundle and tried > 3:
+                        # Fast warm-start check: reuse an earlier repair companion for this (ds, pk).
+                        if dp_sol_cache:
+                            ws_sol: dict[PkgKey, VerKey] | None = None
+                            for prev_sol in dp_sol_cache:
+                                cand_b = dict(prev_sol)
+                                cand_b[pk] = vk
+                                if len(cand_b) <= slots and not ds.has_broken_reqs(cand_b):
+                                    ws_sol = cand_b
+                                    break
+                            if ws_sol is not None:
+                                register_action(ds, ws_sol)
+                                found_any_bundle = True
+                                tried += 1
+                                if is_plain or len(ws_sol) == 1 or tried >= 3:
+                                    break
+                                continue
+                        # Fast cross-deployment warm start (also improves slot sharing).
+                        gws = try_global_warm_start(ds, pk, vk)
+                        if gws is not None:
+                            dp_sol_cache.append(gws)
+                            register_action(ds, gws)
+                            found_any_bundle = True
+                            tried += 1
+                            if is_plain or len(gws) == 1 or tried >= 3:
+                                break
+                            continue
+                        pcls = (ver_bucket(pk, vk), reqs_flat(pk, vk)[1])
+                        if pcls in pcls_sol_cache:
+                            prev_c = pcls_sol_cache[pcls]
+                            if prev_c is not None:
+                                cand_b = dict(prev_c)
+                                cand_b[pk] = vk
+                                register_action(ds, cand_b)
+                                found_any_bundle = True
+                                tried += 1
+                                if is_plain or len(cand_b) == 1 or tried >= 3:
+                                    break
+                            continue
+                        if found_any_bundle and tried >= 3:
                             break
-                        sol = solve_p1_cached(ds, pk, vk, min(slots, 5), 150)
+                        if dp_failed_cls >= 2 and found_any_bundle:
+                            break
+                        if dp_failed_cls >= 3:
+                            break
+                        tried += 1
+                        sol = solve_p1_cached(ds, pk, vk, min(slots, 5), 60)
+                        pcls_sol_cache[pcls] = sol
                         if sol is not None:
+                            dp_sol_cache.append(sol)
+                            record_global_sol(pk, vk, sol)
                             register_action(ds, sol)
                             found_any_bundle = True
-                            if pk[0] == "plain" or len(sol) == 1:
+                            if is_plain or len(sol) == 1:
                                 break
-                elif pk[0] != "plain":
+                        else:
+                            dp_failed_cls += 1
+                elif not is_plain:
                     newest_vk = vlist[0]
                     if ds.has_broken_reqs({pk: newest_vk}):
-                        sol = solve_p1_cached(ds, pk, newest_vk, min(slots, 4), 60)
-                        if sol is not None:
-                            register_action(ds, sol)
+                        gws = try_global_warm_start(ds, pk, newest_vk)
+                        if gws is not None:
+                            dp_sol_cache.append(gws)
+                            register_action(ds, gws)
+                            continue
+                        pcls = (ver_bucket(pk, newest_vk), reqs_flat(pk, newest_vk)[1])
+                        if pcls in pcls_sol_cache:
+                            prev_c = pcls_sol_cache[pcls]
+                            if prev_c is not None:
+                                cand_b = dict(prev_c)
+                                cand_b[pk] = newest_vk
+                                register_action(ds, cand_b)
+                        elif dp_failed_cls < 3:
+                            sol = solve_p1_cached(ds, pk, newest_vk, min(slots, 4), 30)
+                            pcls_sol_cache[pcls] = sol
+                            if sol is not None:
+                                dp_sol_cache.append(sol)
+                                record_global_sol(pk, newest_vk, sol)
+                                register_action(ds, sol)
+                            else:
+                                dp_failed_cls += 1
 
     # --- Phase 2: Bundle-aware marginal-gain-per-slot greedy selection ---
     open_shared: set[SlotKey] = set()
+    open_shared_ver = 0
     plain_used = 0
     sig_tie_cache: dict[frozenset[SlotKey], str] = {}
-
-    def action_valid(act: _BundleAction) -> bool:
-        ds = dep_states[act.dep_id]
-        ver = ds.chosen_ver
-        if act.valid_at_ver == ver:
-            return act.valid_cached
-        ok = ds.rule3_ok_with(act.bundle)
-        act.valid_at_ver = ver
-        act.valid_cached = ok
-        return ok
+    _empty_sig: frozenset[SlotKey] = frozenset()
 
     def apply_action(act: _BundleAction) -> None:
-        nonlocal plain_used
-        ds = dep_states[act.dep_id]
+        nonlocal plain_used, open_shared_ver
+        ds = act.dep_state
+        added_shared = False
         for pk, vk in act.bundle.items():
             ds.chosen[pk] = vk
             if pk[0] == "plain":
                 plain_used += 1
             else:
-                open_shared.add((pk[0], pk[1], vk))
+                sk = (pk[0], pk[1], vk)
+                if sk not in open_shared:
+                    open_shared.add(sk)
+                    added_shared = True
+        if added_shared:
+            open_shared_ver += 1
         ds.chosen_ver += 1
 
     active_actions = list(actions)
@@ -960,17 +1411,18 @@ def build_plan(
         rem_slots = slots - (len(open_shared) + plain_used)
 
         # Filter to still-valid actions fitting in remaining slots, and also
-        # opportunistically absorb any 0-slot positive action immediately.
-        best_free: _BundleAction | None = None
-        best_free_rank: tuple[float, float, int, str] | None = None
+        # opportunistically absorb the best 0-slot positive action per deployment
+        # (0-slot actions do not change open_shared/rem_slots or other deployments).
+        best_free_by_dep: dict[str, tuple[tuple[float, float, int, str], _BundleAction]] = {}
         still: list[_BundleAction] = []
 
         # Track groups by unopened slot signature (shared non-plain slots only, plus single plain).
         sig_groups: dict[frozenset[SlotKey], dict[str, _BundleAction]] = {}
         plain_best: list[tuple[tuple[float, float, int, str], _BundleAction]] = []
+        osv = open_shared_ver
 
         for act in active_actions:
-            ds = dep_states[act.dep_id]
+            ds = act.dep_state
             # Fast overlap check before Rule 3 check.
             chosen = ds.chosen
             if chosen:
@@ -981,23 +1433,37 @@ def build_plan(
                         break
                 if overlap:
                     continue
-            new_sig = act.sig - open_shared
-            cost = len(new_sig) + act.plain_count
+            if act.is_plain_only:
+                new_sig = _empty_sig
+                cost = act.plain_count
+            else:
+                if act.rem_sig_ver != osv:
+                    act.rem_sig = act.rem_sig - open_shared if act.rem_sig else _empty_sig
+                    act.rem_sig_ver = osv
+                    if not act.rem_sig:
+                        act.is_plain_only = True
+                new_sig = act.rem_sig
+                cost = len(new_sig) + act.plain_count
             if cost > rem_slots:
                 continue
             still.append(act)
             if cost == 0:
-                if not action_valid(act):
-                    continue
                 rank = (act.priority, act.today_saving, act.closed_count, act.dep_id)
-                if best_free_rank is None or rank > best_free_rank:
-                    best_free_rank = rank
-                    best_free = act
-            elif act.plain_count > 0 and len(new_sig) == 0:
+                prev_bf = best_free_by_dep.get(act.dep_id)
+                if prev_bf is not None and rank <= prev_bf[0]:
+                    continue
+                ver = ds.chosen_ver
+                if act.valid_at_ver != ver:
+                    act.valid_cached = ds.rule3_ok_with(act.bundle)
+                    act.valid_at_ver = ver
+                if not act.valid_cached:
+                    continue
+                best_free_by_dep[act.dep_id] = (rank, act)
+            elif act.plain_count > 0:
                 ratio = act.priority / cost
                 rank = (ratio, act.today_saving, act.closed_count, act.dep_id)
                 plain_best.append((rank, act))
-            elif act.plain_count == 0:
+            else:
                 grp = sig_groups.get(new_sig)
                 if grp is None:
                     sig_groups[new_sig] = {act.dep_id: act}
@@ -1009,16 +1475,13 @@ def build_plan(
                         prev.closed_count,
                     ):
                         grp[act.dep_id] = act
-            else:
-                ratio = act.priority / cost
-                rank = (ratio, act.today_saving, act.closed_count, act.dep_id)
-                plain_best.append((rank, act))
 
         active_actions = still
 
-        # Apply best 0-slot positive freebie first!
-        if best_free is not None:
-            apply_action(best_free)
+        # Apply best 0-slot positive freebie for every eligible deployment in one pass.
+        if best_free_by_dep:
+            for did in sorted(best_free_by_dep.keys()):
+                apply_action(best_free_by_dep[did][1])
             continue
 
         if rem_slots <= 0:
@@ -1054,18 +1517,30 @@ def build_plan(
                         ):
                             merged[did] = sact
 
+            inv = 1.0 / cost
+            if best_choice_score is not None:
+                ub_pri = 0.0
+                for act in merged.values():
+                    ub_pri += act.priority
+                if ub_pri * inv < best_choice_score[0] - 1e-12:
+                    continue
+
             tot_pri = 0.0
             tot_ts = 0.0
             tot_cc = 0
             for act in merged.values():
-                if not action_valid(act):
+                ds = act.dep_state
+                ver = ds.chosen_ver
+                if act.valid_at_ver != ver:
+                    act.valid_cached = ds.rule3_ok_with(act.bundle)
+                    act.valid_at_ver = ver
+                if not act.valid_cached:
                     continue
                 tot_pri += act.priority
                 tot_ts += act.today_saving
                 tot_cc += act.closed_count
             if tot_pri <= _EPS:
                 continue
-            inv = 1.0 / cost
             ratio_pri = tot_pri * inv
             ratio_ts = tot_ts * inv
             if best_choice_score is not None and ratio_pri < best_choice_score[0] - 1e-12:
@@ -1081,12 +1556,18 @@ def build_plan(
                 best_sig = sig
 
         for pscore, pact in plain_best:
-            if not action_valid(pact):
+            if best_choice_score is not None and pscore <= best_choice_score:
                 continue
-            if best_choice_score is None or pscore > best_choice_score:
-                best_choice_score = pscore
-                best_choice_kind = "plain"
-                best_plain_act = pact
+            ds = pact.dep_state
+            ver = ds.chosen_ver
+            if pact.valid_at_ver != ver:
+                pact.valid_cached = ds.rule3_ok_with(pact.bundle)
+                pact.valid_at_ver = ver
+            if not pact.valid_cached:
+                continue
+            best_choice_score = pscore
+            best_choice_kind = "plain"
+            best_plain_act = pact
 
         if best_choice_kind is None:
             break
@@ -1114,7 +1595,12 @@ def build_plan(
             applied_any = False
             for did in sorted(grp.keys()):
                 act = grp[did]
-                if action_valid(act):
+                ds = act.dep_state
+                ver = ds.chosen_ver
+                if act.valid_at_ver != ver:
+                    act.valid_cached = ds.rule3_ok_with(act.bundle)
+                    act.valid_at_ver = ver
+                if act.valid_cached:
                     apply_action(act)
                     applied_any = True
             if not applied_any:
