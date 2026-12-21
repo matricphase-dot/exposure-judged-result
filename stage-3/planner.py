@@ -848,7 +848,7 @@ def build_plan(
             cur_new_shared: set[SlotKey],
             cur_plain: int,
         ) -> dict[PkgKey, VerKey] | None:
-            nonlocal nodes
+            nonlocal nodes, slot_hit
             if node_limit is not None:
                 if nodes >= node_limit:
                     return None
@@ -898,6 +898,7 @@ def build_plan(
                             if no_open_shared or dep_pk[0] == "plain":
                                 forced_slots += 1
                                 if forced_slots > rem:
+                                    slot_hit = True
                                     return None
                             else:
                                 # Sound lower bound: count 1 iff no target in open_shared satisfies [intro_k, fixed_k).
@@ -913,6 +914,7 @@ def build_plan(
                                 if not has_free:
                                     forced_slots += 1
                                     if forced_slots > rem:
+                                        slot_hit = True
                                         return None
                         # Check intersection conflict of required bounds on forced dep_pk.
                         assert forced_bounds is not None
@@ -955,6 +957,7 @@ def build_plan(
                             if no_open_shared or holder_pk[0] == "plain":
                                 forced_slots += 1
                                 if forced_slots > rem:
+                                    slot_hit = True
                                     return None
                             else:
                                 eco_h, pkg_h = holder_pk
@@ -966,6 +969,7 @@ def build_plan(
                                 if not has_free:
                                     forced_slots += 1
                                     if forced_slots > rem:
+                                        slot_hit = True
                                         return None
                         if broken is None:
                             broken = [(holder_pk, dep_pk, intro_k, fixed_k)]

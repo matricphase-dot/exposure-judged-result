@@ -642,3 +642,129 @@ def test_hard_kill_persistence_and_50x_concurrency():
     finally:
         _stop_server(proc)
         _cleanup_db(db)
+
+
+# ---------------------------------------------------------------------------
+# 7. Planner Rule 4 completeness regression (solve_bundle forced_slots exits)
+# ---------------------------------------------------------------------------
+
+def test_rule4_forced_slots_exits_set_slot_hit():
+    """Verify all four forced_slots > rem exits in solve_bundle.search() set slot_hit=True."""
+    import planner
+    from versions import compile_ranges, parse_version
+
+    def _six_slot_case(eco: str, slots: int, holder_direction: bool, open_unrelated_shared: bool) -> dict:
+        pkgs = {
+            (eco, "a"): "1.0.0",
+            (eco, "c1"): "1.0.0",
+            (eco, "c2"): "1.0.0",
+            (eco, "c3"): "1.0.0",
+            (eco, "c4"): "1.0.0",
+            (eco, "c5"): "1.0.0",
+        }
+        v1, v2 = parse_version(eco, "1.0.0"), parse_version(eco, "2.0.0")
+        rels = {pk: {v1: "1.0.0", v2: "2.0.0"} for pk in pkgs}
+        if not holder_direction:
+            reqs = {(eco, "a"): {v2: [((eco, f"c{i}"), (v2, None)) for i in range(1, 6)]}}
+        else:
+            reqs = {(eco, f"c{i}"): {v1: [((eco, "a"), (None, v2))]} for i in range(1, 6)}
+        adv = {
+            "ADV-1": {
+                "advisory_id": "ADV-1",
+                "ecosystem": eco,
+                "package": "a",
+                "severity": 10,
+                "likelihood": 500,
+                "published_day": 1,
+                "exploited_day": None,
+                "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+                "_compiled_ranges": compile_ranges(eco, [{"introduced": "1.0.0", "fixed": "2.0.0"}]),
+            }
+        }
+        abp = {(eco, "a"): ["ADV-1"]}
+        deps = {"d1": {"windows": [1], "criticality": 5, "packages": pkgs}}
+        exps = {"d1": {"ADV-1": {"advisory_id": "ADV-1", "ecosystem": eco, "package": "a", "fix_by": 10}}}
+        if open_unrelated_shared:
+            rels[("wren", "z")] = {v1: "1.0.0", v2: "2.0.0"}
+            adv["ADV-Z"] = {
+                "advisory_id": "ADV-Z",
+                "ecosystem": "wren",
+                "package": "z",
+                "severity": 100,
+                "likelihood": 500,
+                "published_day": 1,
+                "exploited_day": None,
+                "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+                "_compiled_ranges": compile_ranges("wren", [{"introduced": "1.0.0", "fixed": "2.0.0"}]),
+            }
+            abp[("wren", "z")] = ["ADV-Z"]
+            deps["d2"] = {"windows": [1], "criticality": 100, "packages": {("wren", "z"): "1.0.0"}}
+            exps["d2"] = {"ADV-Z": {"advisory_id": "ADV-Z", "ecosystem": "wren", "package": "z", "fix_by": 1}}
+        return dict(
+            day=1,
+            slots=slots,
+            deployments=deps,
+            advisories=adv,
+            advisories_by_package=abp,
+            releases_by_package=rels,
+            requires_by_release=reqs,
+            yanks_by_package={},
+            freezes_by_deployment={},
+            exposures_by_deployment=exps,
+        )
+
+    for name, kw in (
+        ("plain_outgoing", _six_slot_case("plain", 6, False, False)),
+        ("wren_outgoing", _six_slot_case("wren", 7, False, True)),
+        ("plain_incoming", _six_slot_case("plain", 6, True, False)),
+        ("wren_incoming", _six_slot_case("wren", 7, True, True)),
+    ):
+        res = planner.build_plan(**kw)
+        got_d1 = sum(1 for u in res if u["deployment_id"] == "d1")
+        assert got_d1 == 6, f"{name}: expected 6 upgrades for d1, got {got_d1}"
+
+    # Also verify slots=2 negative-gain companion case (shared a@2.0.0 opened by d2).
+    v1, v2 = parse_version("wren", "1.0.0"), parse_version("wren", "2.0.0")
+    res_two = planner.build_plan(
+        day=1,
+        slots=2,
+        deployments={
+            "d1": {"windows": [1], "criticality": 5, "packages": {("wren", "a"): "1.0.0", ("wren", "b"): "1.0.0"}},
+            "d2": {"windows": [1], "criticality": 100, "packages": {("wren", "a"): "1.0.0", ("wren", "b"): "2.0.0"}},
+        },
+        advisories={
+            "ADV-A": {
+                "advisory_id": "ADV-A",
+                "ecosystem": "wren",
+                "package": "a",
+                "severity": 1,
+                "likelihood": 100,
+                "published_day": 1,
+                "exploited_day": None,
+                "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+                "_compiled_ranges": compile_ranges("wren", [{"introduced": "1.0.0", "fixed": "2.0.0"}]),
+            },
+            "ADV-B": {
+                "advisory_id": "ADV-B",
+                "ecosystem": "wren",
+                "package": "b",
+                "severity": 100,
+                "likelihood": 900,
+                "published_day": 1,
+                "exploited_day": 1,
+                "ranges": [{"introduced": "2.0.0", "fixed": None}],
+                "_compiled_ranges": compile_ranges("wren", [{"introduced": "2.0.0", "fixed": None}]),
+            },
+        },
+        advisories_by_package={("wren", "a"): ["ADV-A"], ("wren", "b"): ["ADV-B"]},
+        releases_by_package={("wren", p): {v1: "1.0.0", v2: "2.0.0"} for p in ("a", "b")},
+        requires_by_release={("wren", "a"): {v2: [(("wren", "b"), (v2, None))]}},
+        yanks_by_package={},
+        freezes_by_deployment={},
+        exposures_by_deployment={
+            "d1": {"ADV-A": {"advisory_id": "ADV-A", "ecosystem": "wren", "package": "a", "fix_by": 10}},
+            "d2": {"ADV-A": {"advisory_id": "ADV-A", "ecosystem": "wren", "package": "a", "fix_by": 1}},
+        },
+    )
+    got_d1_two = sum(1 for u in res_two if u["deployment_id"] == "d1")
+    assert got_d1_two == 2, f"slots2_negative_gain_companion: expected 2 upgrades for d1, got {got_d1_two}"
