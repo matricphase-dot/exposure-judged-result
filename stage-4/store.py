@@ -909,11 +909,18 @@ class ExposureStore:
     ) -> None:
         live = live_map.get(dep_id)
         if live is None:
-            live = {"running": {}, "via": {}, "held": {}, "made": []}
+            live = {"running": {}, "vkeys": {}, "via": {}, "held": {}, "made": []}
             live_map[dep_id] = live
         if running is not None:
             live["running"] = running
-            live["via"] = self._compute_via_for_pkgs(running)
+            live_vkeys = self.scan_vkeys.get(seq)
+            if live_vkeys is None:
+                live_vkeys = {pk: parse_version(pk[0], v) for pk, v in running.items()}
+            live["vkeys"] = live_vkeys
+            live_via = self.scan_via.get(seq)
+            if live_via is None:
+                live_via = self._compute_via_for_pkgs(running)
+            live["via"] = live_via
             check: set[str] = set()
             for pk in running:
                 aids = self.advisories_by_package.get(pk)
@@ -1280,7 +1287,8 @@ class ExposureStore:
 
         When `base_cp` is provided (with `base_cp["cp_seq"] <= cutoff_seq`), only events in
         `[cp_seq, cutoff_seq)` are processed; any deployment that receives a scan dated before
-        its max moment day in `base_cp` is rebuilt individually from scratch for exactness.
+        its max moment day in `base_cp` or before the max advisory event day in `base_cp` for
+        any package in that scan is rebuilt individually from scratch for exactness.
         """
         revs_map: dict[str, list[AdvRev]] = {}
         gone_map: dict[str, tuple[int, int]] = {}
@@ -1326,6 +1334,7 @@ class ExposureStore:
             deps_running_pkg = {pk: set(s) for pk, s in base_cp["deps_running_pkg"].items()}
             live_map = self._clone_live_for_cp(base_cp["live"])
             dep_max_moment = dict(base_cp["dep_max_moment"])
+            cp_adv_max_day: dict[PkgKey, int] = dict(base_cp["cp_adv_max_day"])
         else:
             cp_seq = -1
             cov_now = {}
@@ -1333,6 +1342,7 @@ class ExposureStore:
             deps_running_pkg = {}
             live_map = {}
             dep_max_moment = {}
+            cp_adv_max_day = {}
             if self.s3_baseline_day is not None:
                 for aid, rlist in revs_map.items():
                     base_r = None
@@ -1349,6 +1359,9 @@ class ExposureStore:
                             active_by_pkg[pk] = {aid}
                         else:
                             abp.add(aid)
+                        bday = max(base_r[0], self.s3_baseline_day)
+                        if bday > cp_adv_max_day.get(pk, -1):
+                            cp_adv_max_day[pk] = bday
                 for dep_id in sorted(self.deployments.keys()):
                     base_live = self._init_live_from_baseline(dep_id)
                     if base_live is not None:
@@ -1383,8 +1396,12 @@ class ExposureStore:
                 prev_m_day = dep_max_moment[dep_id][0] if dep_id in dep_max_moment else -1
                 for seq, day, pkgs in slist:
                     if cp_seq <= seq < cutoff_seq:
-                        if base_cp is not None and day < prev_m_day:
+                        if base_cp is not None and (
+                            day < prev_m_day
+                            or any(day < cp_adv_max_day.get(pk, -1) for pk in pkgs)
+                        ):
                             late_deps.add(dep_id)
+                            break
                         else:
                             moments.append((day, seq, 0, dep_id, pkgs))
             for aid, rlist in revs_map.items():
@@ -1422,6 +1439,8 @@ class ExposureStore:
                     active_by_pkg[pk] = {aid}
                 else:
                     abp.add(aid)
+                if day > cp_adv_max_day.get(pk, -1):
+                    cp_adv_max_day[pk] = day
                 dep_set = deps_running_pkg.get(pk)
                 if not dep_set:
                     continue
@@ -1455,6 +1474,8 @@ class ExposureStore:
                 abp = active_by_pkg.get(pk)
                 if abp is not None:
                     abp.discard(aid)
+                if day > cp_adv_max_day.get(pk, -1):
+                    cp_adv_max_day[pk] = day
                 dep_set = deps_running_pkg.get(pk)
                 if not dep_set:
                     continue
@@ -1608,6 +1629,7 @@ class ExposureStore:
             "acceptances": acc_map,
             "meta": meta_map,
             "dep_max_moment": dep_max_moment,
+            "cp_adv_max_day": cp_adv_max_day,
         }
 
     def _build_state_at_cutoff(self, cutoff_seq: int) -> dict[str, Any]:
@@ -4670,7 +4692,10 @@ class ExposureStore:
 
             prev_max_m = self.dep_max_moment.get(deployment_id)
             scans_list = self.scans_by_dep.setdefault(deployment_id, [])
-            is_late_for_dep = prev_max_m is not None and (day, seq) < prev_max_m
+            is_late_for_dep = (
+                day < self.highest_day
+                or (prev_max_m is not None and (day, seq) < prev_max_m)
+            )
             if is_late_for_dep:
                 # Insert in (day, seq) sorted position and rebuild this deployment only.
                 scans_list.append((seq, day, new_pkgs))

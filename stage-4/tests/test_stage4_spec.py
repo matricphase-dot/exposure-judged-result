@@ -33,6 +33,7 @@ if str(STAGE4_DIR) not in sys.path:
     sys.path.insert(0, str(STAGE4_DIR))
 
 import planner as s4_planner  # noqa: E402
+import store as s4_store  # noqa: E402
 import versions as s4_versions  # noqa: E402
 import world_4 as sim4  # noqa: E402
 
@@ -1207,3 +1208,473 @@ def test_dashboard_stage4_playwright(s4: _ServerHandle) -> None:
     # Ignore the expected browser console log for the 401 test request.
     non_auth_errors = [e for e in console_errors if "401" not in e]
     assert non_auth_errors == [], f"Unexpected console errors: {non_auth_errors}"
+
+
+# --- 10. Late-scan regressions (Defects 1 & 2) & differential fuzz -------------------
+
+
+def test_late_scan_live_and_checkpoint_regressions(tmp_path: Path, s4: _ServerHandle) -> None:
+    # Part A (HTTP): Defect 1 — late scans on never-scanned / earlier-unrelated-scanned deps
+    # spanning publish, amendment (narrowing, widening, severity change), and withdrawal.
+    toks = _reset(
+        s4.base_url,
+        deployments=[
+            {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 1, 2, 3, 4, 5, 6]},
+            {"deployment_id": "d2", "team_id": "t1", "criticality": 3, "windows": [0, 1, 2, 3, 4, 5, 6]},
+            {"deployment_id": "d3", "team_id": "t2", "criticality": 3, "windows": [0, 1, 2, 3, 4, 5, 6]},
+        ],
+    )
+    for pkg, ver in [
+        ("vuln", "1.0.0"),
+        ("vuln", "1.1.0"),
+        ("vuln", "2.0.0"),
+        ("vuln2", "1.0.0"),
+        ("vuln2", "1.1.0"),
+        ("vuln2", "2.0.0"),
+        ("other", "1.0.0"),
+        ("wpkg", "1.0.0"),
+        ("marker", "1.0.0"),
+    ]:
+        assert _post(
+            s4.base_url,
+            "/releases",
+            toks["feed"],
+            {"ecosystem": "plain", "package": pkg, "version": ver, "day": 0},
+        ).status_code == 201
+
+    # d2 has an earlier scan on an unrelated package on day 1
+    assert _post(
+        s4.base_url,
+        "/deployments/d2/scans",
+        toks["scanner"],
+        {"day": 1, "packages": [{"ecosystem": "plain", "package": "other", "version": "1.0.0"}]},
+    ).status_code == 200
+    # Day 2: publish advW (wpkg, will be withdrawn day 8)
+    assert _post(
+        s4.base_url,
+        "/advisories",
+        toks["feed"],
+        {
+            "advisory_id": "advW",
+            "ecosystem": "plain",
+            "package": "wpkg",
+            "ranges": [{"introduced": None, "fixed": None}],
+            "severity": 50,
+            "likelihood": 10,
+            "day": 2,
+        },
+    ).status_code == 201
+    # Day 3: publish adv2 (vuln2 <2.0.0, sev 40; narrowed day 6 to <1.1.0)
+    assert _post(
+        s4.base_url,
+        "/advisories",
+        toks["feed"],
+        {
+            "advisory_id": "adv2",
+            "ecosystem": "plain",
+            "package": "vuln2",
+            "ranges": [{"introduced": None, "fixed": "2.0.0"}],
+            "severity": 40,
+            "likelihood": 10,
+            "day": 3,
+        },
+    ).status_code == 201
+    # Day 5: publish adv1 (vuln <1.1.0, sev 50; widened day 7 to <2.0.0 & sev 92)
+    assert _post(
+        s4.base_url,
+        "/advisories",
+        toks["feed"],
+        {
+            "advisory_id": "adv1",
+            "ecosystem": "plain",
+            "package": "vuln",
+            "ranges": [{"introduced": None, "fixed": "1.1.0"}],
+            "severity": 50,
+            "likelihood": 10,
+            "day": 5,
+        },
+    ).status_code == 201
+    # Day 6: narrow adv2 to <1.1.0
+    assert _post(
+        s4.base_url,
+        "/advisories/adv2/amendments",
+        toks["feed"],
+        {"day": 6, "ranges": [{"introduced": None, "fixed": "1.1.0"}]},
+    ).status_code == 200
+    # Day 7: widen adv1 to <2.0.0 and raise severity to 92
+    assert _post(
+        s4.base_url,
+        "/advisories/adv1/amendments",
+        toks["feed"],
+        {"day": 7, "ranges": [{"introduced": None, "fixed": "2.0.0"}], "severity": 92},
+    ).status_code == 200
+    # Day 8: withdraw advW
+    assert _post(
+        s4.base_url,
+        "/advisories/advW/withdrawal",
+        toks["feed"],
+        {"day": 8},
+    ).status_code == 200
+
+    # Late scans arriving on day 8:
+    # - d1 never scanned before, dated day 2
+    assert _post(
+        s4.base_url,
+        "/deployments/d1/scans",
+        toks["scanner"],
+        {
+            "day": 2,
+            "packages": [
+                {"ecosystem": "plain", "package": "vuln", "version": "1.0.0"},
+                {"ecosystem": "plain", "package": "vuln2", "version": "1.1.0"},
+            ],
+        },
+    ).status_code == 200
+    # - d2 had only unrelated scan on day 1, dated day 2 (matches adv1 only after day-7 widening)
+    assert _post(
+        s4.base_url,
+        "/deployments/d2/scans",
+        toks["scanner"],
+        {"day": 2, "packages": [{"ecosystem": "plain", "package": "vuln", "version": "1.1.0"}]},
+    ).status_code == 200
+    # - d3 never scanned before, dated day 3 (wpkg, withdrawn on day 8)
+    assert _post(
+        s4.base_url,
+        "/deployments/d3/scans",
+        toks["scanner"],
+        {"day": 3, "packages": [{"ecosystem": "plain", "package": "wpkg", "version": "1.0.0"}]},
+    ).status_code == 200
+
+    live_exps = _get(s4.base_url, "/exposures", toks["ops"]).json()["exposures"]
+    assert [(e["deployment_id"], e["advisory_id"], e["opened_day"], e["fix_by"]) for e in live_exps] == [
+        ("d1", "adv1", 5, 12),
+        ("d2", "adv1", 7, 14),
+    ]
+    live_sum = _get(s4.base_url, "/summary", toks["ops"]).json()
+    assert live_sum["day"] == 8 and live_sum["open_exposures"] == 2 and live_sum["overdue"] == 0
+
+    as_of_5 = _get(s4.base_url, "/exposures", toks["ops"], {"as_of": 5}).json()["exposures"]
+    assert [(e["deployment_id"], e["advisory_id"], e["opened_day"]) for e in as_of_5] == [
+        ("d1", "adv1", 5),
+        ("d1", "adv2", 3),
+        ("d3", "advW", 3),
+    ]
+    sum_5 = _get(s4.base_url, "/summary", toks["ops"], {"as_of": 5}).json()
+    assert sum_5["day"] == 5 and sum_5["open_exposures"] == 3
+
+    as_of_8_k8 = _get(s4.base_url, "/exposures", toks["ops"], {"as_of": 8, "known": 8}).json()["exposures"]
+    assert [(e["deployment_id"], e["advisory_id"], e["opened_day"], e["fix_by"]) for e in as_of_8_k8] == [
+        ("d1", "adv1", 5, 12),
+        ("d2", "adv1", 7, 14),
+    ]
+    sum_8_k8 = _get(s4.base_url, "/summary", toks["ops"], {"as_of": 8, "known": 8}).json()
+    assert sum_8_k8 == live_sum
+
+    # Part B (in-process ExposureStore): Defect 2 — warmed checkpoint followed by late scans
+    db_path = tmp_path / "defect2.db"
+    st = s4_store.ExposureStore(str(db_path))
+    try:
+        reset_payload = {
+            "feed_token": "tok-feed",
+            "scanner_token": "tok-scan",
+            "ops_token": "tok-ops",
+            "teams": [{"team_id": "t1", "token": "tok-t1"}],
+            "deployments": [
+                {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 1, 2, 3, 4, 5, 6]},
+                {"deployment_id": "d2", "team_id": "t1", "criticality": 3, "windows": [0, 1, 2, 3, 4, 5, 6]},
+                {"deployment_id": "d3", "team_id": "t1", "criticality": 3, "windows": [0, 1, 2, 3, 4, 5, 6]},
+            ],
+        }
+        st.reset(reset_payload)
+        for pkg in ("vuln", "other", "wpkg", "m9", "m10"):
+            st.create_release(
+                "feed", f"rel-{pkg}", "/releases",
+                {"ecosystem": "plain", "package": pkg, "version": "1.0.0", "day": 0, "requires": []},
+            )
+        st.record_scan(
+            "scanner", "s-d2-1", "/deployments/d2/scans", "d2",
+            {"day": 1, "packages": [{"ecosystem": "plain", "package": "other", "version": "1.0.0"}]},
+        )
+        st.create_advisory(
+            "feed", "a-w", "/advisories",
+            {"advisory_id": "advW", "ecosystem": "plain", "package": "wpkg",
+             "ranges": [{"introduced": None, "fixed": None}], "severity": 50, "likelihood": 0, "day": 2},
+        )
+        st.create_advisory(
+            "feed", "a-1", "/advisories",
+            {"advisory_id": "adv1", "ecosystem": "plain", "package": "vuln",
+             "ranges": [{"introduced": None, "fixed": None}], "severity": 50, "likelihood": 0, "day": 5},
+        )
+        st.withdraw_advisory("feed", "w-w", "/advisories/advW/withdrawal", "advW", {"day": 8})
+        # Advance to day 9 and warm checkpoint at known=8
+        st.create_release(
+            "feed", "rel-d9", "/releases",
+            {"ecosystem": "plain", "package": "m9", "version": "2.0.0", "day": 9, "requires": []},
+        )
+        st.list_exposures(role="ops", team_id=None, deployment_id=None, ecosystem=None, limit=100, after=None, as_of=8, known=8)
+        assert len(st._checkpoints) == 1
+        assert "cp_adv_max_day" in next(iter(st._checkpoints.values()))
+
+        # Late scans on day 9
+        st.record_scan(
+            "scanner", "s-d1-2", "/deployments/d1/scans", "d1",
+            {"day": 2, "packages": [{"ecosystem": "plain", "package": "vuln", "version": "1.0.0"}]},
+        )
+        st.record_scan(
+            "scanner", "s-d2-2", "/deployments/d2/scans", "d2",
+            {"day": 2, "packages": [{"ecosystem": "plain", "package": "vuln", "version": "1.0.0"}]},
+        )
+        st.record_scan(
+            "scanner", "s-d3-3", "/deployments/d3/scans", "d3",
+            {"day": 3, "packages": [{"ecosystem": "plain", "package": "wpkg", "version": "1.0.0"}]},
+        )
+        # Advance to day 10 so known=9 uses base_cp (known=8)
+        st.create_release(
+            "feed", "rel-d10", "/releases",
+            {"ecosystem": "plain", "package": "m10", "version": "2.0.0", "day": 10, "requires": []},
+        )
+
+        # Verify live vkeys consistency and sorted scans
+        for dep_id, live in st.live.items():
+            assert set(live["vkeys"].keys()) == set(live["running"].keys())
+        for dep_id, slist in st.scans_by_dep.items():
+            keys = [(s[1], s[0]) for s in slist]
+            assert keys == sorted(keys)
+
+        cached_by_day: dict[int, tuple[Any, Any]] = {}
+        for d in (2, 3, 4, 5, 7, 8, 9):
+            cached_by_day[d] = (
+                json.loads(st.list_exposures(role="ops", team_id=None, deployment_id=None, ecosystem=None, limit=100, after=None, as_of=d, known=9)),
+                json.loads(st.get_summary(as_of=d, known=9)),
+            )
+
+        assert [(e["deployment_id"], e["advisory_id"], e["opened_day"]) for e in cached_by_day[2][0]["exposures"]] == []
+        assert [(e["deployment_id"], e["advisory_id"], e["opened_day"]) for e in cached_by_day[3][0]["exposures"]] == [
+            ("d3", "advW", 3),
+        ]
+        assert [(e["deployment_id"], e["advisory_id"], e["opened_day"]) for e in cached_by_day[9][0]["exposures"]] == [
+            ("d1", "adv1", 5),
+            ("d2", "adv1", 5),
+        ]
+
+        st._clear_known_caches()
+        for d in (2, 3, 4, 5, 7, 8, 9):
+            fresh_exp = json.loads(st.list_exposures(role="ops", team_id=None, deployment_id=None, ecosystem=None, limit=100, after=None, as_of=d, known=9))
+            fresh_sum = json.loads(st.get_summary(as_of=d, known=9))
+            assert cached_by_day[d][0] == fresh_exp, f"exp mismatch at as_of={d}"
+            assert cached_by_day[d][1] == fresh_sum, f"sum mismatch at as_of={d}"
+
+        # Also check exact Checker Case 2 (prior scan day 4, adv day 10, warm known=10, late scan day 5)
+        st.reset(reset_payload)
+        st.create_release("feed", "c2-r", "/releases", {"ecosystem": "plain", "package": "r", "version": "1.0.0", "day": 0, "requires": []})
+        st.record_scan("scanner", "c2-s1", "/deployments/d2/scans", "d2", {"day": 4, "packages": []})
+        st.create_advisory("feed", "c2-a", "/advisories", {
+            "advisory_id": "A2", "ecosystem": "plain", "package": "r",
+            "ranges": [{"introduced": None, "fixed": None}], "severity": 50, "likelihood": 0, "day": 10,
+        })
+        st.create_release("feed", "c2-z1", "/releases", {"ecosystem": "plain", "package": "z", "version": "1.0.0", "day": 11, "requires": []})
+        assert json.loads(st.list_exposures(role="ops", team_id=None, deployment_id="d2", ecosystem=None, limit=100, after=None, as_of=10, known=10))["exposures"] == []
+        st.record_scan("scanner", "c2-s2", "/deployments/d2/scans", "d2", {"day": 5, "packages": [{"ecosystem": "plain", "package": "r", "version": "1.0.0"}]})
+        st.create_release("feed", "c2-z2", "/releases", {"ecosystem": "plain", "package": "z", "version": "2.0.0", "day": 12, "requires": []})
+        assert json.loads(st.list_exposures(role="ops", team_id=None, deployment_id="d2", ecosystem=None, limit=100, after=None, as_of=5, known=11))["exposures"] == []
+        e10 = json.loads(st.list_exposures(role="ops", team_id=None, deployment_id="d2", ecosystem=None, limit=100, after=None, as_of=10, known=11))["exposures"]
+        assert [(e["advisory_id"], e["opened_day"], e["fix_by"]) for e in e10] == [("A2", 10, 100)]
+    finally:
+        st.close()
+        _cleanup_db(db_path)
+
+
+def test_late_scan_differential_fuzz(tmp_path: Path) -> None:
+    rng = random.Random(20261223)
+    db_path = tmp_path / "late_fuzz.db"
+    st = s4_store.ExposureStore(str(db_path))
+    try:
+        deps = [
+            {"deployment_id": f"d{i}", "team_id": "t1", "criticality": rng.randint(1, 5), "windows": [0, 1, 2, 3, 4, 5, 6]}
+            for i in range(6)
+        ]
+        reset_payload = {
+            "feed_token": "tok-feed",
+            "scanner_token": "tok-scan",
+            "ops_token": "tok-ops",
+            "teams": [{"team_id": "t1", "token": "tok-t1"}],
+            "deployments": deps,
+        }
+        pkgs = [("plain", "p0"), ("plain", "p1"), ("plain", "p2"), ("wren", "w0"), ("wren", "w1")]
+        vers = ["1.0.0", "1.1.0", "2.0.0", "2.1.0"]
+
+        def _rand_ranges() -> list[dict[str, Any]]:
+            choice = rng.randint(0, 3)
+            if choice == 0:
+                return [{"introduced": None, "fixed": None}]
+            if choice == 1:
+                return [{"introduced": None, "fixed": rng.choice(vers[1:])}]
+            if choice == 2:
+                return [{"introduced": rng.choice(vers[:2]), "fixed": rng.choice(vers[2:])}]
+            return [{"introduced": rng.choice(vers[:3]), "fixed": None}]
+
+        for trial in range(10):
+            st.reset(reset_payload)
+            seq_k = 0
+
+            def _k() -> str:
+                nonlocal seq_k
+                seq_k += 1
+                return f"t{trial}-k{seq_k}"
+
+            for eco, pkg in pkgs:
+                for ver in vers:
+                    st.create_release(
+                        "feed", _k(), "/releases",
+                        {"ecosystem": eco, "package": pkg, "version": ver, "day": 0, "requires": []},
+                    )
+
+            day = 0
+            adv_ids: list[str] = []
+            withdrawn: set[str] = set()
+            exploited: set[str] = set()
+            warmed_knowns: list[int] = []
+            adv_idx = 0
+
+            def _assert_live_matches_fresh(cur_day: int) -> None:
+                live_exp = json.loads(st.list_exposures(role="ops", team_id=None, deployment_id=None, ecosystem=None, limit=500, after=None))
+                live_sum = json.loads(st.get_summary())
+                as_of_days = sorted({cur_day, max(0, cur_day - 3), max(0, cur_day - 7), max(0, cur_day - 12)})
+                live_as_of = {
+                    d: (
+                        json.loads(st.list_exposures(role="ops", team_id=None, deployment_id=None, ecosystem=None, limit=500, after=None, as_of=d)),
+                        json.loads(st.get_summary(as_of=d)),
+                    )
+                    for d in as_of_days
+                }
+                fresh_state = st._run_global_sweep(None)
+                f_rows, f_sum = st._compute_rows_at(
+                    cur_day, fresh_state["live"], fresh_state["revs"], fresh_state["exploits"],
+                    fresh_state["acceptances"], fresh_state["meta"],
+                )
+                assert live_exp["exposures"] == f_rows, f"trial={trial} day={cur_day}: live exposures mismatch"
+                assert live_sum == f_sum, f"trial={trial} day={cur_day}: live summary mismatch"
+                for d in as_of_days:
+                    d_rows, d_sum = st._compute_rows_at(
+                        d, fresh_state["live"], fresh_state["revs"], fresh_state["exploits"],
+                        fresh_state["acceptances"], fresh_state["meta"],
+                    )
+                    assert live_as_of[d][0]["exposures"] == d_rows, f"trial={trial} day={cur_day} as_of={d}: exposures mismatch"
+                    assert live_as_of[d][1] == d_sum, f"trial={trial} day={cur_day} as_of={d}: summary mismatch"
+                for dep_id, live in st.live.items():
+                    assert set(live["vkeys"].keys()) == set(live["running"].keys())
+                for dep_id, slist in st.scans_by_dep.items():
+                    order = [(s[1], s[0]) for s in slist]
+                    assert order == sorted(order)
+
+            for step in range(45):
+                if rng.random() < 0.45:
+                    prev_day = day
+                    day += rng.choice([1, 1, 2])
+                    # Release marker on new day to open watermark
+                    st.create_release(
+                        "feed", _k(), "/releases",
+                        {"ecosystem": "plain", "package": f"mk{step}", "version": "1.0.0", "day": day, "requires": []},
+                    )
+                    # Warm checkpoint for prev_day so subsequent late scans extend a warmed base_cp
+                    if rng.random() < 0.65:
+                        st.list_exposures(
+                            role="ops", team_id=None, deployment_id=None, ecosystem=None,
+                            limit=500, after=None, as_of=prev_day, known=prev_day,
+                        )
+                        warmed_knowns.append(prev_day)
+
+                op = rng.choices(
+                    ["scan", "late_scan", "pub", "amend", "withdraw", "exploit", "accept"],
+                    weights=[22, 28, 16, 14, 7, 6, 7],
+                )[0]
+                if op == "scan":
+                    dep_id = f"d{rng.randint(0, 5)}"
+                    chosen = rng.sample(pkgs, rng.randint(0, 3))
+                    st.record_scan(
+                        "scanner", _k(), f"/deployments/{dep_id}/scans", dep_id,
+                        {"day": day, "packages": [{"ecosystem": e, "package": p, "version": rng.choice(vers)} for e, p in chosen]},
+                    )
+                elif op == "late_scan":
+                    dep_id = f"d{rng.randint(0, 5)}"
+                    sday = rng.randint(max(0, day - 14), day)
+                    chosen = rng.sample(pkgs, rng.randint(0, 3))
+                    st.record_scan(
+                        "scanner", _k(), f"/deployments/{dep_id}/scans", dep_id,
+                        {"day": sday, "packages": [{"ecosystem": e, "package": p, "version": rng.choice(vers)} for e, p in chosen]},
+                    )
+                elif op == "pub":
+                    adv_idx += 1
+                    aid = f"A{adv_idx}"
+                    eco, pkg = rng.choice(pkgs)
+                    st.create_advisory(
+                        "feed", _k(), "/advisories",
+                        {"advisory_id": aid, "ecosystem": eco, "package": pkg,
+                         "ranges": _rand_ranges(), "severity": rng.choice([25, 50, 75, 92]),
+                         "likelihood": rng.choice([0, 40, 90]), "day": day},
+                    )
+                    adv_ids.append(aid)
+                elif op == "amend":
+                    active = [a for a in adv_ids if a not in withdrawn]
+                    if active:
+                        aid = rng.choice(active)
+                        body: dict[str, Any] = {"day": day}
+                        if rng.random() < 0.8:
+                            body["ranges"] = _rand_ranges()
+                        if rng.random() < 0.6:
+                            body["severity"] = rng.choice([25, 50, 75, 92])
+                        if len(body) > 1:
+                            st.amend_advisory("feed", _k(), f"/advisories/{aid}/amendments", aid, body)
+                elif op == "withdraw":
+                    active = [a for a in adv_ids if a not in withdrawn]
+                    if active:
+                        aid = rng.choice(active)
+                        st.withdraw_advisory("feed", _k(), f"/advisories/{aid}/withdrawal", aid, {"day": day})
+                        withdrawn.add(aid)
+                elif op == "exploit":
+                    active = [a for a in adv_ids if a not in withdrawn and a not in exploited]
+                    if active:
+                        aid = rng.choice(active)
+                        pub_d = st.advisories[aid]["published_day"]
+                        since = rng.randint(pub_d, day) if rng.random() < 0.5 else day
+                        st.flag_exploited("feed", _k(), f"/advisories/{aid}/exploited", aid, {"day": day, "since": since})
+                        exploited.add(aid)
+                elif op == "accept":
+                    live_now = json.loads(st.list_exposures(role="ops", team_id=None, deployment_id=None, ecosystem=None, limit=500, after=None))["exposures"]
+                    if live_now:
+                        pick = rng.choice(live_now)
+                        st.create_acceptance(
+                            "ops", "ops", None, _k(), "/acceptances",
+                            {"deployment_id": pick["deployment_id"], "advisory_id": pick["advisory_id"],
+                             "until": day + rng.randint(1, 10), "day": day},
+                        )
+
+                if step % 15 == 14:
+                    _assert_live_matches_fresh(day)
+
+            # Final advance so every warmed known day (including latest `day`) is queryable
+            final_day = day + 1
+            st.create_release(
+                "feed", _k(), "/releases",
+                {"ecosystem": "plain", "package": "mk-final", "version": "1.0.0", "day": final_day, "requires": []},
+            )
+            _assert_live_matches_fresh(final_day)
+
+            # Check warmed checkpoints + final day against completely cleared cache rebuild
+            check_knowns = sorted(set(warmed_knowns[-6:] + [day]))
+            cached_snaps: dict[tuple[int, int], tuple[Any, Any]] = {}
+            for k in check_knowns:
+                for a in sorted({k, max(0, k - 2), max(0, k - 5), 0}):
+                    cached_snaps[(k, a)] = (
+                        json.loads(st.list_exposures(role="ops", team_id=None, deployment_id=None, ecosystem=None, limit=500, after=None, as_of=a, known=k)),
+                        json.loads(st.get_summary(as_of=a, known=k)),
+                    )
+            st._clear_known_caches()
+            for (k, a), (c_exp, c_sum) in cached_snaps.items():
+                f_exp = json.loads(st.list_exposures(role="ops", team_id=None, deployment_id=None, ecosystem=None, limit=500, after=None, as_of=a, known=k))
+                f_sum = json.loads(st.get_summary(as_of=a, known=k))
+                assert c_exp == f_exp, f"trial={trial} known={k} as_of={a}: checkpoint exp mismatch"
+                assert c_sum == f_sum, f"trial={trial} known={k} as_of={a}: checkpoint sum mismatch"
+    finally:
+        st.close()
+        _cleanup_db(db_path)
