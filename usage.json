@@ -1,0 +1,31 @@
+{
+  "workspace": "C:\\Users\\user\\band-work\\exposure-judged-result",
+  "sessions": null,
+  "models": {
+    "gemini-4-helium": {
+      "input": null,
+      "cache_write": null,
+      "cache_read": null,
+      "output": null,
+      "sessions": null,
+      "first": null,
+      "last": null,
+      "effort": "high",
+      "harness": "Antigravity"
+    }
+  },
+  "band_usage_7d": {
+    "scope_note": "Rolling seat-level dashboard counters, not attributable to this project run.",
+    "builder": {
+      "messages": 11995,
+      "band_tool_calls": 1225,
+      "errors": 2
+    },
+    "checker": {
+      "messages": 3449,
+      "band_tool_calls": 586,
+      "errors": 0
+    }
+  },
+  "note": "Antigravity ACP usage is not captured by the official Claude Code/Codex usage extractor. Null token/session/time fields mean unavailable, not zero. BAND's exact token and cost fields were blank; no model cost is inferred. See FACTORY.md."
+}
